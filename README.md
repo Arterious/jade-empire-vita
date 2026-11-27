@@ -1,33 +1,44 @@
 # Jade Empire for PS Vita
 
-Homebrew loader for the 32-bit Android release of Jade Empire: Special Edition.
+This is my PS Vita port of *Jade Empire: Special Edition*. It runs the 32-bit Android release using a homebrew loader. I’ve confirmed that v0.1.49 reaches the title screen from a fresh install on my Vita using the three files listed below.
 
 ## Install
 
-1. Install the kubridge kernel plugin and place libshacccg.suprx in `ur0:data/` or `ur0:data/external/`.
+1. Install the `kubridge` kernel plugin and place `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`.
 2. Install the VPK with VitaShell.
-3. Copy your game APK (armeabi-v7a) and both expansions to `ux0:data/jadeempire/`:
+3. Copy the 32-bit Android APK and both expansion files to `ux0:data/jadeempire/`. If you need help finding the version I tested, try Googling “Jade Empire Special Edition Android APK with OBB”. Make sure you have three separate files:
 
+   - `Jade-Empire-v1-0-0-143255.apk`
    - `main.10.com.aspyr.jadeempire.obb`
    - `patch.10.com.aspyr.jadeempire.obb`
 
-4. Launch Jade Empire. The loader extracts the libraries on first use.
+4. Launch Jade Empire. The loader extracts the libraries on first launch.
 
-For upgrades, install the VPK over the previous version. Settings and logs are in `ux0:data/jadeempire/`.
+If you’re upgrading, install the new VPK over the previous version. Settings and logs are in `ux0:data/jadeempire/`.
 
 ## Known issue
 
-Temporary loss of audio was reported during the Spirit Cave fight. Include the loader version and session log with bug reports.
+I lost audio once during the boss fight in the Spirit Cave on v0.1.44. The game kept running and the sound came back on its own after a few minutes.
+
+If you run into this or another issue, please tell me which loader version you were using and what was happening in the game. Attach `ux0:data/jadeempire/log.txt` from that session so I can look into it.
 
 ## Build
 
-Use the softfp VitaSDK (sdk-vita_softfp-snapshot-20260828.667.1). The loader links SDL2 with VitaGL support, vitaGL, vitaShaRK, SceShaccCgExt, math-neon, kubridge, zlib and taiHEN. The dependency baseline is SDL2 2.32.8 with the VitaSDK sdl2_vitagl patch, vitaShaRK v1.7, SceShaccCgExt v1.0.1 and the bythos14 kubridge fork at 417ddde.
+I built the loader with the softfp VitaSDK snapshot `sdk-vita_softfp-snapshot-20260828.667.1` and the following dependencies:
 
-Apply vitagl/vitagl-je.patch to vitaGL revision 464876a. Build and install vitaGL for the softfp SDK with NO_SPLASHSCREEN=1, SOFTFP_ABI=1, HAVE_SHARK_LOG=1, LOG_ERRORS=1 and HAVE_SHADER_CACHE=1. With VITASDK set and its bin directory on PATH, run:
+- SDL2 `2.32.8` with the VitaSDK `sdl2_vitagl` patch
+- vitaGL at commit `464876a`, with `vitagl/vitagl-je.patch` from this repository
+- vitaShaRK `v1.7` and SceShaccCgExt `v1.0.1`
+- The bythos14 fork of `kubridge` at commit `417ddde`
+- `math-neon`, `zlib` and `taiHEN`
+
+Apply the vitaGL patch, then build and install vitaGL for the softfp SDK with `NO_SPLASHSCREEN=1`, `SOFTFP_ABI=1`, `HAVE_SHARK_LOG=1`, `LOG_ERRORS=1` and `HAVE_SHADER_CACHE=1`.
+
+With `VITASDK` set and `$VITASDK/bin` on your `PATH`, run these commands from the repository root:
 
 ```sh
 cmake -S . -B build
 cmake --build build -j4
 ```
 
-The installable package is build/JadeEmpire.vpk. The matching unstripped ELF is build/JadeEmpire. Keep it alongside the release for crash diagnosis.
+The installable package is `build/JadeEmpire.vpk`. Keep the matching unstripped ELF at `build/JadeEmpire` alongside the release so you can trace crash addresses back to the source.
