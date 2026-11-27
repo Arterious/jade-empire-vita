@@ -1,0 +1,3023 @@
+diff --git a/Makefile b/Makefile
+index 62c532f..fabb381 100644
+--- a/Makefile
++++ b/Makefile
+@@ -152,10 +152,6 @@ ifeq ($(HAVE_PROFILING),1)
+ CFLAGS += -DHAVE_PROFILING
+ endif
+ 
+-ifeq ($(HAVE_VERTEX_LAYOUT_CACHE),1)
+-CFLAGS += -DHAVE_VERTEX_LAYOUT_CACHE
+-endif
+-
+ ifeq ($(LOG_ERRORS),2)
+ CFLAGS += -DLOG_ERRORS -DFILE_LOG
+ endif
+diff --git a/README.md b/README.md
+index 2cfbeb0..958a081 100644
+--- a/README.md
++++ b/README.md
+@@ -80,7 +80,6 @@ In order to build vitaGL use the following command: `make install`.
+ |`DISABLE_FFP_MULTITEXTURE=1`| Disables multitexture processing during draw calls performed with fixed function pipeline.|
+ |`HAVE_WRAPPED_ALLOCATORS=1`| Allows usage of vgl allocators inside wrapped allocators.|
+ |`HAVE_SHADER_CACHE=1`| Enables fast automatic file caching (based on XH3 xxHash algorithm) for application provided shaders.|
+-|`HAVE_VERTEX_LAYOUT_CACHE=1`| Enables vertex attributes/streams layouts caching with shaders pipeline. May improve performances.|
+ |`NO_CLIB=1`| Disables sceClib functions usage for easier debugging at the cost of slightly slower CPU code.|
+ |`DISABLE_W_CLAMPING=1`| Disables W clamping during viewport calculation. Might fix some glitches.|
+ |`NO_TILE_CLIPPER=1`| Disables early tile clipping for scissor testing. Slightly reduces CPU workload but increases GPU workload.|
+diff --git a/source/buffers.c b/source/buffers.c
+index 9ef4257..112918c 100644
+--- a/source/buffers.c
++++ b/source/buffers.c
+@@ -38,9 +38,6 @@ void *index_object; // Index object address for vgl* draw pipeline
+ 
+ static vao default_vao; // Vertex Array Object used when no vao is bound
+ vao *cur_vao = &default_vao; // Current in-use vertex array object
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-uint32_t vertex_layout_cur_ver = 0;
+-#endif
+ 
+ query *active_query = NULL; // Active query object
+ static query queries[MAX_QUERIES_NUM]; // Available query objects pool
+@@ -48,9 +45,6 @@ uint32_t *queries_buffer = NULL; // Buffer used for visibility testing
+ SceGxmNotification query_fence; // Fence used for occlusion queries sync
+ 
+ void reset_vao(vao *v) {
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	v->vertex_layout_version = ++vertex_layout_cur_ver;
+-#endif
+ 	vgl_memset(v->vertex_attrib_offsets, 0, sizeof(uint32_t) * VERTEX_ATTRIBS_NUM);
+ 	vgl_memset(v->vertex_attrib_vbo, 0, sizeof(uint32_t) * VERTEX_ATTRIBS_NUM);
+ 	for (int i = 0; i < VERTEX_ATTRIBS_NUM; i++) {
+@@ -290,6 +284,11 @@ void glDeleteVertexArrays(GLsizei n, const GLuint *gl_arrays) {
+ 	}
+ }
+ 
++uint32_t vgl_stat_subdata_inplace, vgl_stat_subdata_append, vgl_stat_subdata_orphan, vgl_stat_bufferdata;
++uint64_t vgl_stat_orphan_bytes, vgl_stat_bufferdata_bytes, vgl_stat_subdata_bytes;
++uint32_t vgl_stat_alloc_fail;
++uint32_t vgl_je_buf_gen; // JE port: buffer data versions (shared.h)
++
+ inline __attribute__((always_inline)) void glGenBuffers(GLsizei n, GLuint *res) {
+ 	THREAD_SAFE()
+ 
+@@ -306,6 +305,9 @@ inline __attribute__((always_inline)) void glGenBuffers(GLsizei n, GLuint *res)
+ #endif
+ 		gpu_buf->ptr = NULL;
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
++		gpu_buf->written_hw = 0;
++		gpu_buf->mapped = GL_FALSE;
++		vgl_je_buf_touch(gpu_buf); // JE port: a new buffer at an old one's address is another version
+ 		res[i] = (GLuint)gpu_buf;
+ 	}
+ }
+@@ -377,6 +379,7 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+ 	GLboolean was_scratch = gpu_buf->scratch;
+ #endif
++	vgl_je_buf_touch(gpu_buf); // JE port
+ 	switch (usage) {
+ 	case GL_STREAM_DRAW:
+ 	case GL_STREAM_COPY:
+@@ -423,19 +426,49 @@ inline void glNamedBufferData(GLuint buffer, GLsizei size, const void *data, GLe
+ #endif
+ 		gpu_buf->ptr = gpu_buf->alloc_func(size);	
+ 
++	vgl_stat_bufferdata++;
++	vgl_stat_bufferdata_bytes += size;
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (!gpu_buf->ptr) {
++		vgl_stat_alloc_fail++;
++#ifdef LOG_ERRORS
++		vgl_log("%s:%d glBufferData failed to alloc %d bytes (usage 0x%X).\n", __FILE__, __LINE__, size, usage);
++#endif
+ 		SET_GL_ERROR(GL_OUT_OF_MEMORY)
+ 	}
+ #endif
+ 
+ 	gpu_buf->size = size;
+ 	gpu_buf->last_frame = OBJ_NOT_USED;
++	gpu_buf->written_hw = data ? size : 0;
+ 
+ 	if (data)
+ 		vgl_fast_memcpy(gpu_buf->ptr, data, size);
+ }
+ 
++/* JE port (v0.1.33): a buffer of GPU memory holding `size` bytes of `data`,
++ * for the loader's VertexBuffersOnGPU (vbgpu.c). Returns its name, and the
++ * GPU address of its data in *gpu_data, or 0 when there was no room. Binds
++ * nothing, and leaves vitaGL's error state as it was. */
++GLuint vgl_je_static_buffer(const void *data, uint32_t size, void **gpu_data) {
++	GLenum err = vgl_error;
++	GLuint id = 0;
++	glGenBuffers(1, &id);
++	if (!id)
++		return 0;
++	glNamedBufferData(id, size, data, GL_STATIC_DRAW);
++	vbo *gpu_buf = (vbo *)id;
++	if (!gpu_buf->ptr) {
++		glDeleteBuffers(1, &id);
++		vgl_error = err;
++		return 0;
++	}
++	vgl_error = err;
++	if (gpu_data)
++		*gpu_data = gpu_buf->ptr;
++	return id;
++}
++
+ void glBufferData(GLenum target, GLsizei size, const GLvoid *data, GLenum usage) {
+ 	THREAD_SAFE()
+ 
+@@ -473,21 +506,36 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 	}
+ #endif
+ 
++	vgl_stat_subdata_bytes += size;
++	vgl_je_buf_touch(gpu_buf); // JE port
+ #ifndef BUFFERS_SPEEDHACK
+ 	// Allocating a new buffer
+ 	if (gpu_buf->last_frame != OBJ_NOT_USED && (vgl_framecount - gpu_buf->last_frame <= FRAME_PURGE_FREQ)) {
++		/* Jade Empire port: a write past everything written since this storage
++		 * was allocated cannot touch data a pending draw reads (the D3D
++		 * NOOVERWRITE ring-buffer pattern), so it goes in place. Only rewrites
++		 * of earlier data need a fresh copy of the buffer. */
++		if (offset >= gpu_buf->written_hw) {
++			vgl_memcpy((uint8_t *)gpu_buf->ptr + offset, data, size);
++			gpu_buf->written_hw = offset + size;
++			vgl_stat_subdata_append++;
++			return;
++		}
++		vgl_stat_subdata_orphan++;
++		vgl_stat_orphan_bytes += gpu_buf->size;
+ #if defined(HAVE_SCRATCH_MEMORY) && !defined(DISABLE_CIRCULAR_POOL)
+ 		uint8_t *ptr = gpu_buf->scratch ? vgl_reserve_data_pool(gpu_buf->size) : gpu_buf->alloc_func(gpu_buf->size);
+ #else
+ 		uint8_t *ptr = gpu_buf->alloc_func(gpu_buf->size);
+ #endif
+ 
+-#ifdef LOG_ERRORS
+ 		if (!ptr) {
++			vgl_stat_alloc_fail++;
++#ifdef LOG_ERRORS
+ 			vgl_log("%s:%d glBufferSubData failed to alloc a buffer of %ld bytes. Buffer content won't be updated.\n", __FILE__, __LINE__, gpu_buf->size);
++#endif
+ 			return;
+ 		}
+-#endif
+ 
+ 		// Copying up previous data combined to modified data
+ 		if (offset > 0)
+@@ -504,10 +552,15 @@ inline void glNamedBufferSubData(GLuint buffer, GLintptr offset, GLsizeiptr size
+ 
+ 		gpu_buf->ptr = ptr;
+ 		gpu_buf->last_frame = OBJ_NOT_USED;
++		// Treat the rest of the buffer as stale, as D3D DISCARD semantics allow
++		gpu_buf->written_hw = offset + size;
+ 	} else
+ #endif
+ 	{
+ 		vgl_memcpy((uint8_t *)gpu_buf->ptr + offset, data, size);
++		vgl_stat_subdata_inplace++;
++		if (offset + size > gpu_buf->written_hw)
++			gpu_buf->written_hw = offset + size;
+ 	}
+ }
+ 
+@@ -552,6 +605,7 @@ inline void *glMapNamedBuffer(GLuint buffer, GLenum access) {
+ 
+ 	// FIXME: Current implementation doesn't take into account 'last_frame' state
+ 	gpu_buf->mapped = GL_TRUE;
++	vgl_je_buf_touch(gpu_buf); // JE port
+ 	return gpu_buf->ptr;
+ }
+ 
+@@ -587,6 +641,7 @@ inline void *glMapNamedBufferRange(GLuint buffer, GLintptr offset, GLsizeiptr le
+ 
+ 	// FIXME: Current implementation doesn't take into account 'last_frame' state
+ 	gpu_buf->mapped = GL_TRUE;
++	vgl_je_buf_touch(gpu_buf); // JE port
+ 	return (void *)((uint8_t *)gpu_buf->ptr + offset);
+ }
+ 
+@@ -620,6 +675,7 @@ inline GLboolean glUnmapNamedBuffer(GLuint buffer) {
+ 
+ 	gpu_buf->last_frame = OBJ_NOT_USED;
+ 	gpu_buf->mapped = GL_FALSE;
++	vgl_je_buf_touch(gpu_buf); // JE port
+ 	return GL_TRUE;
+ }
+ 
+@@ -958,9 +1014,21 @@ void vglBufferData(GLenum target, const GLvoid *data) {
+ #endif
+ 
+ 	gpu_buf->ptr = (GLvoid *)data;
++	vgl_je_buf_touch(gpu_buf); // JE port
+ }
+ 
+ void vglSetVertexAttribPoolSize(uint32_t main_size, uint32_t aux_size) {
+ 	main_vertex_attrib_pool_size = main_size;
+ 	aux_vertex_attrib_pool_size = aux_size;
+ }
++
++/* Jade Empire port: the names the loader uses for the buffer statistics
++ * (loader/vitagl_je.h, vitaGL.h). Aliases, the counters are the vgl_stat_* above. */
++extern uint32_t vgl_je_bufdata_calls __attribute__((alias("vgl_stat_bufferdata")));
++extern uint64_t vgl_je_bufdata_bytes __attribute__((alias("vgl_stat_bufferdata_bytes")));
++extern uint32_t vgl_je_buf_alloc_fails __attribute__((alias("vgl_stat_alloc_fail")));
++extern uint64_t vgl_je_bufsub_bytes __attribute__((alias("vgl_stat_subdata_bytes")));
++extern uint32_t vgl_je_bufsub_appended __attribute__((alias("vgl_stat_subdata_append")));
++extern uint32_t vgl_je_bufsub_copied __attribute__((alias("vgl_stat_subdata_orphan")));
++extern uint64_t vgl_je_bufsub_copied_bytes __attribute__((alias("vgl_stat_orphan_bytes")));
++extern uint32_t vgl_je_bufsub_in_place __attribute__((alias("vgl_stat_subdata_inplace")));
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 3b91d11..4ee1c29 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -23,6 +23,7 @@
+ 
+ #define _GNU_SOURCE
+ #include <string.h>
++#include <arm_neon.h>
+ #include "shared.h"
+ #include "utils/glsl_utils.h"
+ #include "utils/shacccg_paramquery.h"
+@@ -35,6 +36,10 @@
+ #include "utils/xxhash_utils.h"
+ #ifdef HAVE_SHADER_CACHE
+ char vgl_shader_cache_path[256];
++// JE port: shader warm up. The loader may hold shader cache files in memory
++// (read by a helper thread at start): it is asked for every file looked up,
++// hands one over (valid until its next call) or returns NULL for the card.
++void *(*vgl_je_shader_cache_get)(const char *fname, uint32_t *size) = NULL;
+ #endif
+ #ifdef HAVE_TEX_CACHE
+ char vgl_file_cache_path[256];
+@@ -94,8 +99,17 @@ char vgl_file_cache_path[256];
+ 			gpu_buf->last_frame = vgl_framecount; \
+ 			attributes[i].offset = 0; \
+ 		} else { \
+-			ptrs[i] = gpu_alloc_mapped_temp(count * streams[i].stride); \
+-			vgl_fast_memcpy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
++			void *je_shared = vgl_je_shared_copy(p, attributes, streams, ptrs, je_copied, i); /* JE port */ \
++			if (je_shared) { \
++				ptrs[i] = je_shared; \
++				vgl_je_stat_shared_bytes += count * streams[i].stride; \
++			} else { \
++				vgl_je_mark(VGL_JE_ST_VCOPY); \
++				ptrs[i] = vgl_je_vcopy((void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
++				vgl_je_note_copy((void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * streams[i].stride, count * streams[i].stride); \
++				je_copied |= 1u << i; \
++				vgl_je_mark(VGL_JE_ST_VERTDATA); \
++			} \
+ 			attributes[i].offset = 0; \
+ 		} \
+ 	} else { \
+@@ -103,6 +117,36 @@ char vgl_file_cache_path[256];
+ 	}
+ #endif
+ 
++/* JE port: an indexed draw copies client data only from the lowest index it
++ * uses (low, kept a multiple of 4 so the stream address keeps its alignment);
++ * the stream address is moved back by as many vertices, so index i still
++ * reads vertex i. Buffer objects are pointed at as they are. */
++#define handle_unpacked_attrib_range(low, top) \
++	if (cur_vao->vertex_attrib_state & (1 << attr_idx)) { \
++		if (cur_vao->vertex_attrib_vbo[attr_idx]) { \
++			vbo *gpu_buf = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx]; \
++			ptrs[i] = (uint8_t *)gpu_buf->ptr + cur_vao->vertex_attrib_offsets[attr_idx]; \
++			gpu_buf->last_frame = vgl_framecount; \
++			attributes[i].offset = 0; \
++		} else { \
++			void *je_shared = vgl_je_shared_copy(p, attributes, streams, ptrs, je_copied, i); \
++			if (je_shared) { \
++				ptrs[i] = je_shared; \
++				vgl_je_stat_shared_bytes += (top - low) * streams[i].stride; \
++			} else { \
++				vgl_je_mark(VGL_JE_ST_VCOPY); \
++				uint8_t *je_buf = (uint8_t *)vgl_je_vcopy((void *)cur_vao->vertex_attrib_offsets[attr_idx] + low * streams[i].stride, (top - low) * streams[i].stride); \
++				ptrs[i] = je_buf - low * streams[i].stride; \
++				vgl_je_note_copy((void *)cur_vao->vertex_attrib_offsets[attr_idx] + low * streams[i].stride, (top - low) * streams[i].stride); \
++				je_copied |= 1u << i; \
++				vgl_je_mark(VGL_JE_ST_VERTDATA); \
++			} \
++			attributes[i].offset = 0; \
++		} \
++	} else { \
++		disable_draw_attrib(i) \
++	}
++
+ #define handle_speedhack_attrib() \
+ 	for (int i = 0; i < p->attr_num; i++) { \
+ 		uint8_t attr_idx = p->attr_map[i]; \
+@@ -369,123 +413,8 @@ typedef struct {
+ 	attr_mapping *glsl_attr_map;
+ 	void *unif_fbuffer;
+ 	void *unif_vbuffer;
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint32_t vertex_layout_version;
+-#endif
+ } program;
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-enum {
+-	VERTEX_LAYOUT_MULTI_DRAW,
+-	VERTEX_LAYOUT_ARRAYS,
+-	VERTEX_LAYOUT_ELEMENTS
+-};
+-
+-typedef struct {
+-	program *prog;
+-	vao *vao;
+-	uint32_t prog_version;
+-	uint32_t vao_version;
+-	uint8_t type;
+-	uint8_t variant;
+-	GLboolean is_packed;
+-	GLboolean is_full_vbo;
+-	SceGxmVertexAttribute attr[VERTEX_ATTRIBS_NUM];
+-	SceGxmVertexStream stream[VERTEX_ATTRIBS_NUM];
+-	SceGxmVertexProgram *vprog;
+-} vertex_layout_cache_entry;
+-
+-#define VERTEX_LAYOUT_CACHE_ENTRIES 4
+-static uint32_t vertex_program_layout_current_ver = 0;
+-static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_ENTRIES] = {};
+-static uint8_t vertex_layout_cache_id = 0;
+-
+-static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup(program *p, uint8_t type, uint8_t variant) {
+-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant) {
+-			return entry;
+-		}
+-	}
+-	return NULL;
+-}
+-
+-static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup_simple(program *p, uint8_t type) {
+-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version) {
+-			return entry;
+-		}
+-	}
+-	return NULL;
+-}
+-
+-static inline __attribute__((always_inline)) void vertex_layout_cache_insert(program *p, uint8_t type, uint8_t variant,
+-	GLboolean is_packed, GLboolean is_full_vbo, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams) {
+-	vertex_layout_cache_entry *entry = &vertex_layout_cache[vertex_layout_cache_id];
+-	vertex_layout_cache_id = (vertex_layout_cache_id + 1) & (VERTEX_LAYOUT_CACHE_ENTRIES - 1);
+-	entry->prog = p;
+-	entry->vao = cur_vao;
+-	entry->prog_version = p->vertex_layout_version;
+-	entry->vao_version = cur_vao->vertex_layout_version;
+-	entry->type = type;
+-	entry->variant = variant;
+-	entry->is_packed = is_packed;
+-	entry->is_full_vbo = is_full_vbo;
+-	vgl_fast_memcpy(entry->attr, attributes, p->attr_num * sizeof(SceGxmVertexAttribute));
+-	vgl_fast_memcpy(entry->stream, streams, p->attr_num * sizeof(SceGxmVertexStream));
+-	entry->vprog = p->vprog;
+-}
+-
+-static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(program *p, GLboolean is_packed,
+-	uint32_t first, uint32_t packed_count, uint32_t unpacked_count, void **ptrs) {
+-	uint8_t first_attr_idx = p->attr_map[0];
+-	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[first_attr_idx];
+-
+-	if (is_packed) {
+-		uint32_t stride = cur_vao->vertex_stream_config[first_attr_idx].stride;
+-		if (target_vbo) {
+-			ptrs[0] = (uint8_t *)target_vbo->ptr + first * stride;
+-			target_vbo->last_frame = vgl_framecount;
+-		} else {
+-			uint32_t size = packed_count * stride;
+-#ifdef SAFER_DRAW_SPEEDHACK
+-			if (size > SAFE_DRAW_SIZE_THRESHOLD) {
+-				ptrs[0] = (void *)cur_vao->vertex_attrib_offsets[first_attr_idx] + first * stride;
+-			} else
+-#endif
+-			{
+-				ptrs[0] = gpu_alloc_mapped_temp(size);
+-				vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[first_attr_idx] + first * stride, size);
+-			}
+-		}
+-	} else {
+-		for (int i = 0; i < p->attr_num; i++) {
+-			uint8_t attr_idx = p->attr_map[i];
+-			if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+-				uint32_t stride = cur_vao->vertex_stream_config[attr_idx].stride;
+-				vbo *attr_vbo = (vbo *)cur_vao->vertex_attrib_vbo[attr_idx];
+-				if (attr_vbo) {
+-					ptrs[i] = (uint8_t *)attr_vbo->ptr + cur_vao->vertex_attrib_offsets[attr_idx] + first * stride;
+-					attr_vbo->last_frame = vgl_framecount;
+-				} else {
+-					uint32_t size = unpacked_count * stride;
+-#ifdef SAFER_DRAW_SPEEDHACK
+-					if (size > SAFE_DRAW_SIZE_THRESHOLD) {
+-						ptrs[i] = (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * stride;
+-					} else
+-#endif
+-					{
+-						ptrs[i] = gpu_alloc_mapped_temp(size);
+-						vgl_fast_memcpy(ptrs[i], (void *)cur_vao->vertex_attrib_offsets[attr_idx] + first * stride, size);
+-					}
+-				}
+-			}
+-		}
+-	}
+-}
+-#endif
+-
+ // Internal shaders and array
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
+@@ -773,6 +702,20 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ 	shark_clear_output();
+ #ifdef HAVE_SHADER_CACHE
+ 	SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++	if (f < 0) {
++		// JE port: the bucket folder is made on demand (vglInit no longer makes them all)
++		char dir[256];
++		strncpy(dir, cache_fname, sizeof(dir) - 1);
++		dir[sizeof(dir) - 1] = 0;
++		char *slash = strrchr(dir, '/');
++		if (!slash)
++			return;
++		*slash = 0;
++		sceIoMkdir(dir, 0777);
++		f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++		if (f < 0)
++			return;
++	}
+ 	size_t sz;
+ 	void *buf = serialize_shader(NULL, &sz, s, save_bindings);
+ 	sceIoWrite(f, buf, sz);
+@@ -782,11 +725,6 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ }
+ 
+ void reset_custom_shaders(void) {
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	sceClibMemset(&vertex_layout_cache, 0, sizeof(vertex_layout_cache));
+-	vertex_layout_cache_id = 0;
+-#endif
+-
+ 	// Init custom shaders
+ 	sceClibMemset(shaders, 0, sizeof(uint32_t) * MAX_CUSTOM_SHADERS);
+ 
+@@ -796,6 +734,390 @@ void reset_custom_shaders(void) {
+ 	}
+ }
+ 
++/* JE port: the stock packed-stream detection looked at the second attribute
++ * only and ignored attributes in client memory, so a draw with position and
++ * normal interleaved in a buffer object and texture coordinates in client
++ * memory had those coordinates fetched from the buffer object at a truncated
++ * offset. It also put whole buffer offsets into the 16-bit attribute offset.
++ * Attributes now share one copied stream only when every enabled one lives in
++ * client memory, interleaved within the first one's stride; buffer objects
++ * always get one stream per attribute, pointed at the attribute's own data. */
++static inline __attribute__((always_inline)) GLboolean vgl_je_client_interleaved(program *p, const SceGxmVertexStream *streams) {
++	if (p->attr_num < 2)
++		return GL_FALSE;
++	uint8_t a0 = p->attr_map[0];
++	if (!(cur_vao->vertex_attrib_state & (1 << a0)) || cur_vao->vertex_attrib_vbo[a0])
++		return GL_FALSE;
++	uint32_t o0 = cur_vao->vertex_attrib_offsets[a0];
++	uint32_t stride = streams[0].stride;
++	for (int i = 1; i < p->attr_num; i++) {
++		uint8_t ai = p->attr_map[i];
++		if (!(cur_vao->vertex_attrib_state & (1 << ai)))
++			continue; // reads its constant value, any layout will do
++		if (cur_vao->vertex_attrib_vbo[ai] || streams[i].stride != stride)
++			return GL_FALSE;
++		uint32_t o = cur_vao->vertex_attrib_offsets[ai];
++		if (o < o0 || o >= o0 + stride)
++			return GL_FALSE;
++	}
++	return GL_TRUE;
++}
++
++/* JE port: the loader's frame capture sees every draw as it goes to GXM: the
++ * attribute and stream layout the vertex program was patched for, the stream
++ * addresses and the default uniform buffers */
++void (*vgl_je_draw_hook)(uint32_t attr_num, const SceGxmVertexAttribute *attrs, const SceGxmVertexStream *streams,
++	void *const *stream_ptrs, const void *vprog, const void *fprog, const void *vunif, uint32_t vunif_size,
++	const void *funif, uint32_t funif_size) = NULL;
++#define vgl_je_call_draw_hook() \
++	if (vgl_je_draw_hook) { \
++		void *je_sp[VERTEX_ATTRIBS_NUM]; \
++		for (int i = 0; i < p->attr_num; i++) { \
++			uint8_t attr_idx = p->attr_map[i]; \
++			je_sp[i] = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? (is_packed ? ptrs[0] : ptrs[i]) : (void *)cur_vao->vertex_attrib_value[attr_idx]; \
++		} \
++		vgl_je_draw_hook(p->attr_num, attributes, streams, je_sp, p->vprog, p->fprog, vgl_def_vert_buf, p->vshader->unif_buf_size, vgl_def_frag_buf, p->fshader->unif_buf_size); \
++	}
++
++/* JE port: every enabled attribute sits in a buffer object (no index scan needed) */
++static inline __attribute__((always_inline)) GLboolean vgl_je_all_in_vbos(program *p) {
++	for (int i = 0; i < p->attr_num; i++) {
++		uint8_t ai = p->attr_map[i];
++		if ((cur_vao->vertex_attrib_state & (1 << ai)) && !cur_vao->vertex_attrib_vbo[ai])
++			return GL_FALSE;
++	}
++	return GL_TRUE;
++}
++
++/* JE port: draw statistics (shared.h) */
++uint32_t vgl_je_stat_idx_hits, vgl_je_stat_idx_misses, vgl_je_stat_idx_client, vgl_je_stat_idx_checks, vgl_je_stat_idx_wrong;
++uint64_t vgl_je_stat_idx_scanned, vgl_je_stat_copy_bytes, vgl_je_stat_shared_bytes;
++
++/* JE port: the highest of n indices. Index buffers sit in uncached memory,
++ * where every load is a bus transfer of its own, so the bulk is read 16
++ * indices (32 bytes) at a time with NEON, from a 16-byte boundary. */
++static uint32_t vgl_je_scan_u16(const uint16_t *p, uint32_t n, uint32_t *lo) {
++	uint32_t top = 0, low = 0xffffffffu, i = 0;
++	while (i < n && ((uintptr_t)(p + i) & 15)) {
++		if (p[i] > top)
++			top = p[i];
++		if (p[i] < low)
++			low = p[i];
++		i++;
++	}
++	if (n - i >= 16) {
++		uint16x8_t m0 = vdupq_n_u16(0), m1 = m0;
++		uint16x8_t l0 = vdupq_n_u16(0xffff), l1 = l0;
++		for (; i + 16 <= n; i += 16) {
++			const uint16_t *q = (const uint16_t *)__builtin_assume_aligned(p + i, 16);
++			uint16x8_t a = vld1q_u16(q), b = vld1q_u16(q + 8);
++			m0 = vmaxq_u16(m0, a);
++			m1 = vmaxq_u16(m1, b);
++			l0 = vminq_u16(l0, a);
++			l1 = vminq_u16(l1, b);
++		}
++		m0 = vmaxq_u16(m0, m1);
++		uint16x4_t r = vpmax_u16(vget_low_u16(m0), vget_high_u16(m0));
++		r = vpmax_u16(r, r);
++		r = vpmax_u16(r, r);
++		if (vget_lane_u16(r, 0) > top)
++			top = vget_lane_u16(r, 0);
++		l0 = vminq_u16(l0, l1);
++		uint16x4_t m = vpmin_u16(vget_low_u16(l0), vget_high_u16(l0));
++		m = vpmin_u16(m, m);
++		m = vpmin_u16(m, m);
++		if (vget_lane_u16(m, 0) < low)
++			low = vget_lane_u16(m, 0);
++	}
++	for (; i < n; i++) {
++		if (p[i] > top)
++			top = p[i];
++		if (p[i] < low)
++			low = p[i];
++	}
++	*lo = n ? low : 0;
++	return top;
++}
++static uint32_t vgl_je_scan_u32(const uint32_t *p, uint32_t n, uint32_t *lo) {
++	uint32_t top = 0, low = 0xffffffffu, i = 0;
++	while (i < n && ((uintptr_t)(p + i) & 15)) {
++		if (p[i] > top)
++			top = p[i];
++		if (p[i] < low)
++			low = p[i];
++		i++;
++	}
++	if (n - i >= 8) {
++		uint32x4_t m0 = vdupq_n_u32(0), m1 = m0;
++		uint32x4_t l0 = vdupq_n_u32(0xffffffffu), l1 = l0;
++		for (; i + 8 <= n; i += 8) {
++			const uint32_t *q = (const uint32_t *)__builtin_assume_aligned(p + i, 16);
++			uint32x4_t a = vld1q_u32(q), b = vld1q_u32(q + 4);
++			m0 = vmaxq_u32(m0, a);
++			m1 = vmaxq_u32(m1, b);
++			l0 = vminq_u32(l0, a);
++			l1 = vminq_u32(l1, b);
++		}
++		m0 = vmaxq_u32(m0, m1);
++		uint32x2_t r = vpmax_u32(vget_low_u32(m0), vget_high_u32(m0));
++		r = vpmax_u32(r, r);
++		if (vget_lane_u32(r, 0) > top)
++			top = vget_lane_u32(r, 0);
++		l0 = vminq_u32(l0, l1);
++		uint32x2_t m = vpmin_u32(vget_low_u32(l0), vget_high_u32(l0));
++		m = vpmin_u32(m, m);
++		if (vget_lane_u32(m, 0) < low)
++			low = vget_lane_u32(m, 0);
++	}
++	for (; i < n; i++) {
++		if (p[i] > top)
++			top = p[i];
++		if (p[i] < low)
++			low = p[i];
++	}
++	*lo = n ? low : 0;
++	return top;
++}
++static inline __attribute__((always_inline)) uint32_t vgl_je_scan(const void *idx, uint32_t n, int is32, uint32_t *lo) {
++	vgl_je_stat_idx_scanned += n;
++	return is32 ? vgl_je_scan_u32((const uint32_t *)idx, n, lo) : vgl_je_scan_u16((const uint16_t *)idx, n, lo);
++}
++
++/* JE port: the highest index of a draw whose vertices are (partly) in client
++ * memory, so vitaGL knows how many to copy. A range of the bound index
++ * buffer is scanned once per version of the buffer's data (every write to it
++ * makes a new one, shared.h vgl_je_buf_touch) and remembered; static meshes
++ * drawn with client vertex arrays then cost no scan at all after their first
++ * frame. One remembered answer in 64 is checked against a scan: a wrong one
++ * turns the memory off for good. */
++#define JE_IDX_CACHE 2048
++typedef struct {
++	vbo *buf;
++	uint32_t gen, off, count, is32, top, low;
++} je_idx_ent;
++static je_idx_ent je_idx_cache[JE_IDX_CACHE];
++static uint32_t je_idx_hit_n;
++static GLboolean je_idx_cache_off;
++
++static uint32_t vgl_je_top_index(const void *idx, uint32_t count, int is32, uint32_t *lo) {
++	vbo *ib = (vbo *)cur_vao->index_array_unit;
++	if (je_idx_cache_off || !ib || !ib->ptr || ib->mapped || (const uint8_t *)idx < (const uint8_t *)ib->ptr ||
++	    (const uint8_t *)idx + count * (is32 ? 4 : 2) > (const uint8_t *)ib->ptr + ib->size) {
++		vgl_je_stat_idx_client++;
++		return vgl_je_scan(idx, count, is32, lo);
++	}
++	uint32_t off = (const uint8_t *)idx - (const uint8_t *)ib->ptr;
++	uint32_t h = (((uint32_t)ib >> 3) ^ (off * 2654435761u) ^ (count * 40503u) ^ (uint32_t)is32) & (JE_IDX_CACHE - 1);
++	je_idx_ent *e = &je_idx_cache[h];
++	if (e->buf == ib && e->gen == ib->je_gen && e->off == off && e->count == count && e->is32 == (uint32_t)is32) {
++		vgl_je_stat_idx_hits++;
++		if ((++je_idx_hit_n & 63) == 0) {
++			vgl_je_stat_idx_checks++;
++			uint32_t low;
++			uint32_t top = vgl_je_scan(idx, count, is32, &low);
++			if (top != e->top || low != e->low) {
++				vgl_je_stat_idx_wrong++;
++				je_idx_cache_off = GL_TRUE;
++#ifdef LOG_ERRORS
++				vgl_log("%s:%d JE: remembered highest index %u, scanned %u (buffer %p offset %u count %u): index memory off\n",
++					__FILE__, __LINE__, e->top, top, ib, off, count);
++#endif
++				*lo = low;
++				return top;
++			}
++		}
++		*lo = e->low;
++		return e->top;
++	}
++	uint32_t low;
++	uint32_t top = vgl_je_scan(idx, count, is32, &low);
++	e->buf = ib;
++	e->gen = ib->je_gen;
++	e->off = off;
++	e->count = count;
++	e->is32 = is32;
++	e->top = top;
++	e->low = low;
++	vgl_je_stat_idx_misses++;
++	*lo = low;
++	return top;
++}
++
++/* JE port (v0.1.35): the loader's GL thread copies a draw's client vertex
++ * data when the game makes the call, so it works out the draw's index range
++ * itself, and hands it over here for the next indexed draw: vitaGL then does
++ * not scan the indices a second time. One hint in 64 is checked against a
++ * scan; a wrong one is counted and logged, and the wider range is used. */
++static GLboolean je_hint_on;
++static uint32_t je_hint_low, je_hint_top, je_hint_n;
++uint32_t vgl_je_stat_hint_used, vgl_je_stat_hint_checks, vgl_je_stat_hint_wrong;
++void vgl_je_draw_hint(GLboolean on, uint32_t low, uint32_t top) {
++	je_hint_on = on;
++	je_hint_low = low;
++	je_hint_top = top;
++}
++
++/* JE port: what client vertex copies could be spared (statistics only):
++ * bytes below the lowest index a draw used (vitaGL copies from index 0), and
++ * bytes copied from the same address and size as earlier in the frame or in
++ * the frame before (data that may not have changed). */
++uint64_t vgl_je_stat_below_low_bytes, vgl_je_stat_repeat_bytes, vgl_je_stat_samefr_bytes;
++/* JE port: copy client vertex data of indexed draws from the lowest index used
++ * on (1, the loader's VertexCopyRange option) or from index 0 like vitaGL (0) */
++GLboolean vgl_je_range_copy = GL_TRUE;
++#define JE_COPY_SEEN 1024
++typedef struct {
++	uint32_t src, bytes, frame;
++} je_copy_seen_t;
++static je_copy_seen_t je_copy_seen[JE_COPY_SEEN];
++static void vgl_je_note_copy(const void *src, uint32_t bytes) {
++	uint32_t s = (uint32_t)src;
++	je_copy_seen_t *e = &je_copy_seen[(((s >> 4) * 2654435761u) ^ (bytes * 40503u)) & (JE_COPY_SEEN - 1)];
++	if (e->src == s && e->bytes == bytes) {
++		if (e->frame == vgl_framecount)
++			vgl_je_stat_samefr_bytes += bytes;
++		else if (e->frame + 1 == vgl_framecount)
++			vgl_je_stat_repeat_bytes += bytes;
++	}
++	e->src = s;
++	e->bytes = bytes;
++	e->frame = vgl_framecount;
++}
++
++/* JE port: client vertex data kept on the GPU (VertexCache). Most of what the
++ * game draws from client memory is the same data from the same address
++ * every frame (90% of the bytes in the v0.1.29 log), copied into GPU memory
++ * again for every draw. Copies of 1 KB and up go into a 6 MB ring in VRAM
++ * instead, remembered by address and size with a hash of the bytes: the
++ * next draw of the same bytes (hashed again, which reads them once, at about
++ * a third of the cost of a copy into GPU memory) points at that copy.
++ * Nothing used by a draw in the last 4 frames is overwritten (the GPU may
++ * still read it): when the ring would have to, the copy goes to vitaGL's
++ * per frame memory as before. */
++GLboolean vgl_je_vcache_on = GL_TRUE;
++uint64_t vgl_je_stat_vc_hit_bytes, vgl_je_stat_vc_new_bytes, vgl_je_stat_vc_full;
++#define VC_SIZE (6u << 20)
++#define VC_SLOTS 4096
++#define VC_MIN 1024
++#define VC_FRAMES 4
++typedef struct {
++	uint32_t src, bytes;
++	uint64_t hash, vs;
++} je_vc_ent_t;
++static je_vc_ent_t je_vc_tab[VC_SLOTS];
++static uint8_t *je_vc_ring;
++static uint64_t je_vc_head;
++static uint64_t je_vc_low[VC_FRAMES];
++static uint32_t je_vc_frame = 0xffffffffu;
++static GLboolean je_vc_failed;
++
++static uint64_t vgl_je_vc_hash(const uint8_t *p, uint32_t n) {
++	uint32x4_t a = vdupq_n_u32(0x9e3779b9u), b = vdupq_n_u32(0x85ebca6bu);
++	const uint32x4_t k1 = vdupq_n_u32(0x01000193u), k2 = vdupq_n_u32(0x27d4eb2fu);
++	uint32_t i = 0;
++	for (; i + 32 <= n; i += 32) {
++		uint32x4_t x = vreinterpretq_u32_u8(vld1q_u8(p + i));
++		uint32x4_t y = vreinterpretq_u32_u8(vld1q_u8(p + i + 16));
++		a = vmlaq_u32(x, a, k1);
++		b = vmlaq_u32(y, b, k2);
++	}
++	uint32_t h1 = vgetq_lane_u32(a, 0) ^ (vgetq_lane_u32(a, 1) * 31u) ^ (vgetq_lane_u32(a, 2) * 961u) ^ (vgetq_lane_u32(a, 3) * 29791u);
++	uint32_t h2 = vgetq_lane_u32(b, 0) ^ (vgetq_lane_u32(b, 1) * 37u) ^ (vgetq_lane_u32(b, 2) * 1369u) ^ (vgetq_lane_u32(b, 3) * 50653u);
++	for (; i < n; i++)
++		h1 = (h1 ^ p[i]) * 16777619u;
++	return ((uint64_t)h1 << 32 | h2) ^ n;
++}
++
++static void *vgl_je_vc_get(const void *src, uint32_t bytes) {
++	if (!vgl_je_vcache_on || je_vc_failed || bytes < VC_MIN || bytes > VC_SIZE / 8)
++		return NULL;
++	if (!je_vc_ring) {
++		je_vc_ring = (uint8_t *)vglAlloc(VC_SIZE, VGL_MEM_VRAM);
++		if (!je_vc_ring) {
++			je_vc_failed = GL_TRUE;
++			return NULL;
++		}
++		for (int i = 0; i < VC_FRAMES; i++)
++			je_vc_low[i] = UINT64_MAX;
++	}
++	if (vgl_framecount != je_vc_frame) {
++		je_vc_frame = vgl_framecount;
++		je_vc_low[je_vc_frame % VC_FRAMES] = UINT64_MAX;
++	}
++	uint64_t h = vgl_je_vc_hash((const uint8_t *)src, bytes);
++	uint32_t s = (uint32_t)src;
++	je_vc_ent_t *e = &je_vc_tab[(((s >> 4) * 2654435761u) ^ (bytes * 40503u)) & (VC_SLOTS - 1)];
++	uint64_t *low = &je_vc_low[je_vc_frame % VC_FRAMES];
++	if (e->src == s && e->bytes == bytes && e->hash == h && je_vc_head <= e->vs + VC_SIZE) {
++		if (e->vs < *low)
++			*low = e->vs;
++		vgl_je_stat_vc_hit_bytes += bytes;
++		return je_vc_ring + (uint32_t)(e->vs % VC_SIZE);
++	}
++	uint64_t v = je_vc_head;
++	uint32_t phys = (uint32_t)(v % VC_SIZE);
++	if (phys + bytes > VC_SIZE)
++		v += VC_SIZE - phys;
++	uint64_t oldest = UINT64_MAX;
++	for (int i = 0; i < VC_FRAMES; i++)
++		if (je_vc_low[i] < oldest)
++			oldest = je_vc_low[i];
++	if (oldest != UINT64_MAX && v + bytes > oldest + VC_SIZE) {
++		vgl_je_stat_vc_full++;
++		return NULL;
++	}
++	uint8_t *dst = je_vc_ring + (uint32_t)(v % VC_SIZE);
++	vgl_fast_memcpy(dst, src, bytes);
++	je_vc_head = v + bytes;
++	e->src = s;
++	e->bytes = bytes;
++	e->hash = h;
++	e->vs = v;
++	if (v < *low)
++		*low = v;
++	vgl_je_stat_vc_new_bytes += bytes;
++	return dst;
++}
++
++/* JE port: client vertex bytes for a draw, from the VertexCache ring or
++ * copied into this frame's GPU memory */
++static void *vgl_je_vcopy(const void *src, uint32_t bytes) {
++	void *p = vgl_je_vc_get(src, bytes);
++	if (p)
++		return p;
++	p = gpu_alloc_mapped_temp(bytes);
++	vgl_fast_memcpy(p, src, bytes);
++	vgl_je_stat_copy_bytes += bytes;
++	return p;
++}
++
++/* JE port: bytes of one vertex attribute element */
++static inline __attribute__((always_inline)) uint32_t vgl_je_attr_bytes(const SceGxmVertexAttribute *a) {
++	static const uint8_t k_comp_bytes[] = { 1, 1, 2, 2, 1, 1, 2, 2, 2, 4 }; // U8 S8 U16 S16 U8N S8N U16N S16N F16 F32
++	return a->format < sizeof(k_comp_bytes) ? a->componentCount * k_comp_bytes[a->format] : 0;
++}
++
++/* JE port: an attribute in client memory interleaved with one copied already
++ * (same stride, inside the same vertex record) reads from that copy instead
++ * of a copy of its own: position and normal sharing a 24-byte record were
++ * copied twice, as were the grass's two texture coordinates */
++static inline __attribute__((always_inline)) void *vgl_je_shared_copy(program *p, const SceGxmVertexAttribute *attributes,
++	const SceGxmVertexStream *streams, void *const *ptrs, uint32_t copied, int i) {
++	uint32_t stride = streams[i].stride, bytes = vgl_je_attr_bytes(&attributes[i]);
++	if (!copied || !bytes)
++		return NULL;
++	uint32_t src = cur_vao->vertex_attrib_offsets[p->attr_map[i]];
++	for (int j = 0; j < i; j++) {
++		if (!(copied & (1u << j)) || streams[j].stride != stride)
++			continue;
++		uint32_t base = cur_vao->vertex_attrib_offsets[p->attr_map[j]];
++		/* (the stream address keeps 4-byte alignment) */
++		if (src >= base && src - base + bytes <= stride && !((src - base) & 3))
++			return (uint8_t *)ptrs[j] + (src - base);
++	}
++	return NULL;
++}
++
+ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *idx_ptr, const GLint *first, const GLsizei *count, GLint lowest, GLsizei highest, GLsizei drawcount) {
+ #ifdef HAVE_PROFILING
+ 	uint32_t draw_start = sceKernelGetProcessTimeLow();
+@@ -890,48 +1212,13 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ #endif
+ 	}
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_entry *layout_entry = vertex_layout_lookup(p, VERTEX_LAYOUT_MULTI_DRAW, 0);
+-	if (layout_entry) {
+-#ifdef HAVE_PROFILING
+-		vgl_vcache_stats.layout_hits++;
+-#endif
+-		void *ptrs[VERTEX_ATTRIBS_NUM];
+-		SceGxmVertexStream *streams = layout_entry->stream;
+-		vertex_layout_setup_ptrs(p, layout_entry->is_packed, lowest, highest - lowest, highest, ptrs);
+-		p->vprog = layout_entry->vprog;
+-		sceGxmSetVertexProgram(gxm_context, p->vprog);
+-		upload_uniforms();
+-		for (int j = 0; j < drawcount; j++) {
+-			for (int i = 0; i < p->attr_num; i++) {
+-				uint8_t attr_idx = p->attr_map[i];
+-				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+-					if (layout_entry->is_packed) {
+-						sceGxmSetVertexStream(gxm_context, i, ptrs[0] + (first[j] - lowest) * streams[0].stride);
+-					} else {
+-						sceGxmSetVertexStream(gxm_context, i, ptrs[i] + (first[j] - lowest) * streams[i].stride);
+-					}
+-				}
+-			}
+-			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, idx_ptr, count[j]);
+-		}
+-#ifdef HAVE_PROFILING
+-		shaders_draw_profiler_cnt += sceKernelGetProcessTimeLow() - draw_start;
+-		shaders_draw_cnt++;
+-#endif
+-		return;
+-	}
+-#ifdef HAVE_PROFILING
+-	vgl_vcache_stats.layout_misses++;
+-#endif
+-#endif
+-
+ 	// Aligning attributes
+ 	SceGxmVertexAttribute *attributes;
+ 	SceGxmVertexStream *streams;
+ 	align_attributes(attributes, streams);
+ 
+ 	void *ptrs[VERTEX_ATTRIBS_NUM];
++	uint32_t je_copied = 0; // JE port: attributes whose client data was copied (vgl_je_shared_copy)
+ 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	GLboolean is_packed[VERTEX_ATTRIBS_NUM];
+@@ -965,6 +1252,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 		if (is_packed && (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]])))
+ 			is_packed = GL_FALSE;
+ 	}
++	is_packed = vgl_je_client_interleaved(p, streams); // JE port
+ #endif
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	// Gathering real attribute data pointers
+@@ -1018,9 +1306,6 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ 
+ 	// Uploading new vertex program
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_insert(p, VERTEX_LAYOUT_MULTI_DRAW, 0, is_packed, GL_FALSE, attributes, streams);
+-#endif
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
+ 
+ 	// Uploading both fragment and vertex uniforms data
+@@ -1061,9 +1346,11 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
++	vgl_je_mark(VGL_JE_ST_FRAGPROG); // JE port
+ 	setup_frag_program();
+ 
+ 	// Uploading fragment textures on relative texture units
++	vgl_je_mark(VGL_JE_ST_TEXTURES); // JE port
+ 	for (int i = 0; i < p->max_frag_texunit_idx; i++) {
+ #ifndef SAMPLERS_SPEEDHACK
+ 		if (p->frag_texunits[i]) {
+@@ -1148,46 +1435,14 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ 	}
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint8_t layout_variant = instanced ? 1 : 0;
+-	vertex_layout_cache_entry *layout_entry = vertex_layout_lookup(p, VERTEX_LAYOUT_ARRAYS, layout_variant);
+-	if (layout_entry) {
+-#ifdef HAVE_PROFILING
+-		vgl_vcache_stats.layout_hits++;
+-#endif
+-		void *ptrs[VERTEX_ATTRIBS_NUM];
+-		vertex_layout_setup_ptrs(p, layout_entry->is_packed, first, count, count, ptrs);
+-		p->vprog = layout_entry->vprog;
+-		sceGxmSetVertexProgram(gxm_context, p->vprog);
+-		upload_uniforms();
+-		for (int i = 0; i < p->attr_num; i++) {
+-			uint8_t attr_idx = p->attr_map[i];
+-			if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+-				if (layout_entry->is_packed)
+-					sceGxmSetVertexStream(gxm_context, i, ptrs[0]);
+-				else
+-					sceGxmSetVertexStream(gxm_context, i, ptrs[i]);
+-			} else {
+-				sceGxmSetVertexStream(gxm_context, i, cur_vao->vertex_attrib_value[attr_idx]);
+-			}
+-		}
+-#ifdef HAVE_PROFILING
+-		shaders_draw_profiler_cnt += sceKernelGetProcessTimeLow() - draw_start;
+-		shaders_draw_cnt++;
+-#endif
+-		return GL_TRUE;
+-	}
+-#ifdef HAVE_PROFILING
+-	vgl_vcache_stats.layout_misses++;
+-#endif
+-#endif
+-
+ 	// Aligning attributes
++	vgl_je_mark(VGL_JE_ST_VERTDATA); // JE port
+ 	SceGxmVertexAttribute *attributes;
+ 	SceGxmVertexStream *streams;
+ 	align_attributes(attributes, streams);
+ 
+ 	void *ptrs[VERTEX_ATTRIBS_NUM];
++	uint32_t je_copied = 0; // JE port: attributes whose client data was copied (vgl_je_shared_copy)
+ #ifndef DRAW_SPEEDHACK
+ 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
+ #ifdef STRICT_DRAW_COMPLIANCE
+@@ -1222,6 +1477,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 		if (is_packed && (!(cur_vao->vertex_attrib_offsets[p->attr_map[0]] + streams[0].stride > cur_vao->vertex_attrib_offsets[p->attr_map[1]] && cur_vao->vertex_attrib_offsets[p->attr_map[1]] > cur_vao->vertex_attrib_offsets[p->attr_map[0]])))
+ 			is_packed = GL_FALSE;
+ 	}
++	is_packed = vgl_je_client_interleaved(p, streams); // JE port
+ #endif
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	// Gathering real attribute data pointers
+@@ -1263,8 +1519,10 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ 			} else
+ #endif
+ 			{
+-				ptrs[0] = gpu_alloc_mapped_temp(count * streams[0].stride);
+-				vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride);
++				vgl_je_mark(VGL_JE_ST_VCOPY); // JE port
++				ptrs[0] = vgl_je_vcopy((void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride); // JE port
++				vgl_je_note_copy((void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + first * streams[0].stride, count * streams[0].stride); // JE port
++				vgl_je_mark(VGL_JE_ST_VERTDATA); // JE port
+ 			}
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+@@ -1298,16 +1556,17 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ 
+ 	// Uploading new vertex program
++	vgl_je_mark(VGL_JE_ST_VERTPROG); // JE port
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ARRAYS, layout_variant, is_packed, GL_FALSE, attributes, streams);
+-#endif
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
+ 
+ 	// Uploading both fragment and vertex uniforms data
++	vgl_je_mark(VGL_JE_ST_UNIFORMS); // JE port
+ 	upload_uniforms();
++	vgl_je_call_draw_hook() // JE port
+ 
+ 	// Uploading vertex streams
++	vgl_je_mark(VGL_JE_ST_STREAMS); // JE port
+ 	for (int i = 0; i < p->attr_num; i++) {
+ 		uint8_t attr_idx = p->attr_map[i];
+ 		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
+@@ -1347,9 +1606,11 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 	program *p = &progs[cur_program - 1];
+ 
+ 	// Check if a blend info rebuild is required and upload fragment program
++	vgl_je_mark(VGL_JE_ST_FRAGPROG); // JE port
+ 	setup_frag_program();
+ 
+ 	// Uploading fragment textures on relative texture units
++	vgl_je_mark(VGL_JE_ST_TEXTURES); // JE port
+ 	for (int i = 0; i < p->max_frag_texunit_idx; i++) {
+ #ifndef SAMPLERS_SPEEDHACK
+ 		if (p->frag_texunits[i]) {
+@@ -1434,66 +1695,14 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 	}
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_entry *layout_entry = vertex_layout_lookup_simple(p, VERTEX_LAYOUT_ELEMENTS);
+-	if (layout_entry) {
+-		if (!layout_entry->is_full_vbo && !top_idx) {
+-			if ((index_type & 1) == 0) {
+-				for (int i = 0; i < count; i++) {
+-					if (idx_buf[i] > top_idx)
+-						top_idx = idx_buf[i];
+-				}
+-			} else {
+-				uint32_t *_idx_buf = (uint32_t *)idx_buf;
+-				for (int i = 0; i < count; i++) {
+-					if (_idx_buf[i] > top_idx)
+-						top_idx = _idx_buf[i];
+-				}
+-			}
+-			top_idx += base_idx + 1;
+-		}
+-#ifndef INDICES_SPEEDHACK
+-		if (top_idx && top_idx < 0xFFFF)
+-			index_type &= ~1;
+-#endif
+-		if (layout_entry->variant == (uint8_t)index_type) {
+-#ifdef HAVE_PROFILING
+-			vgl_vcache_stats.layout_hits++;
+-#endif
+-			void *ptrs[VERTEX_ATTRIBS_NUM];
+-			vertex_layout_setup_ptrs(p, layout_entry->is_packed, 0, top_idx, top_idx, ptrs);
+-			p->vprog = layout_entry->vprog;
+-			sceGxmSetVertexProgram(gxm_context, p->vprog);
+-			upload_uniforms();
+-			for (int i = 0; i < p->attr_num; i++) {
+-				uint8_t attr_idx = p->attr_map[i];
+-				if (cur_vao->vertex_attrib_state & (1 << attr_idx)) {
+-					if (layout_entry->is_packed)
+-						sceGxmSetVertexStream(gxm_context, i, ptrs[0]);
+-					else
+-						sceGxmSetVertexStream(gxm_context, i, ptrs[i]);
+-				} else {
+-					sceGxmSetVertexStream(gxm_context, i, cur_vao->vertex_attrib_value[attr_idx]);
+-				}
+-			}
+-#ifdef HAVE_PROFILING
+-			shaders_draw_profiler_cnt += sceKernelGetProcessTimeLow() - draw_start;
+-			shaders_draw_cnt++;
+-#endif
+-			return GL_TRUE;
+-		}
+-	}
+-#ifdef HAVE_PROFILING
+-	vgl_vcache_stats.layout_misses++;
+-#endif
+-#endif
+-
+ 	// Aligning attributes
++	vgl_je_mark(VGL_JE_ST_VERTDATA); // JE port
+ 	SceGxmVertexAttribute *attributes;
+ 	SceGxmVertexStream *streams;
+ 	align_attributes(attributes, streams);
+ 
+ 	void *ptrs[VERTEX_ATTRIBS_NUM];
++	uint32_t je_copied = 0; // JE port: attributes whose client data was copied (vgl_je_shared_copy)
+ #ifndef DRAW_SPEEDHACK
+ 	vbo *target_vbo = (vbo *)cur_vao->vertex_attrib_vbo[p->attr_map[0]];
+ 	GLboolean is_full_vbo = GL_TRUE;
+@@ -1531,29 +1740,48 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 			is_packed = GL_FALSE;
+ 	} else if (!target_vbo)
+ 		is_full_vbo = GL_FALSE;
++	// JE port: the loop above stops at the first attribute in another buffer
++	// object and can miss a later one in client memory, which then got copied
++	// with a highest index of zero
++	is_packed = vgl_je_client_interleaved(p, streams);
++	is_full_vbo = vgl_je_all_in_vbos(p);
+ #endif
+ 
+ 	// Detecting highest index value
++	uint32_t je_low = 0; // JE port: lowest index used (statistics)
+ 	if (!is_full_vbo && !top_idx) {
+-		if ((index_type & 1) == 0)
+-		{
+-			for (int i = 0; i < count; i++) {
+-				if (idx_buf[i] > top_idx) {
+-					top_idx = idx_buf[i];
+-				}
+-			}
+-		}
+-		else
+-		{
+-			uint32_t *_idx_buf = (uint32_t *)idx_buf;
+-			for (int i = 0; i < count; i++) {
+-				if (_idx_buf[i] > top_idx) {
+-					top_idx = _idx_buf[i];
++		/* JE port: remembered per index buffer version, NEON scan otherwise */
++		vgl_je_mark(VGL_JE_ST_IDXSCAN);
++		if (je_hint_on) {
++			/* JE port (v0.1.35): the range the loader's GL thread worked out */
++			top_idx = je_hint_top;
++			je_low = je_hint_low;
++			vgl_je_stat_hint_used++;
++			if ((++je_hint_n & 63) == 0) {
++				uint32_t low;
++				uint32_t top = vgl_je_scan(idx_buf, count, index_type & 1, &low);
++				vgl_je_stat_hint_checks++;
++				if (top != top_idx || low != je_low) {
++					vgl_je_stat_hint_wrong++;
++#ifdef LOG_ERRORS
++					vgl_log("%s:%d JE: index range hint %u..%u, scanned %u..%u (count %d)\n",
++						__FILE__, __LINE__, je_low, top_idx, low, top, count);
++#endif
++					if (top > top_idx)
++						top_idx = top;
++					if (low < je_low)
++						je_low = low;
+ 				}
+ 			}
+-		}
++		} else
++			top_idx = vgl_je_top_index(idx_buf, count, index_type & 1, &je_low);
++		vgl_je_mark(VGL_JE_ST_VERTDATA);
+ 		top_idx += base_idx + 1;
++		je_low += base_idx;
+ 	}
++	/* JE port: not for instanced draws, whose per-instance attributes do not
++	 * follow the index */
++	uint32_t je_rlow = (vgl_je_range_copy && !(index_type & 2) && je_low < top_idx) ? (je_low & ~3u) : 0;
+ 
+ #ifdef STRICT_DRAW_COMPLIANCE
+ 	// Gathering real attribute data pointers
+@@ -1595,8 +1823,13 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 			} else
+ #endif
+ 			{
+-				ptrs[0] = gpu_alloc_mapped_temp(top_idx * streams[0].stride);
+-				vgl_fast_memcpy(ptrs[0], (void *)cur_vao->vertex_attrib_offsets[p->attr_map[0]], top_idx * streams[0].stride);
++				vgl_je_mark(VGL_JE_ST_VCOPY); // JE port
++				/* JE port: from the lowest index used (je_rlow, 0 when off) */
++				uint8_t *je_buf = (uint8_t *)vgl_je_vcopy((uint8_t *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + je_rlow * streams[0].stride, (top_idx - je_rlow) * streams[0].stride);
++				ptrs[0] = je_buf - je_rlow * streams[0].stride;
++				vgl_je_stat_below_low_bytes += je_low * streams[0].stride; // JE port
++				vgl_je_note_copy((uint8_t *)cur_vao->vertex_attrib_offsets[p->attr_map[0]] + je_rlow * streams[0].stride, (top_idx - je_rlow) * streams[0].stride); // JE port
++				vgl_je_mark(VGL_JE_ST_VERTDATA); // JE port
+ 			}
+ 			for (int i = 0; i < p->attr_num; i++) {
+ 				uint8_t attr_idx = p->attr_map[i];
+@@ -1608,7 +1841,12 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ 		for (int i = 0; i < p->attr_num; i++) {
+ 			uint8_t attr_idx = p->attr_map[i];
+ 			attributes[i].regIndex = p->attr[attr_idx].regIndex;
+-			handle_unpacked_attrib(0, top_idx);
++			handle_unpacked_attrib_range(je_rlow, top_idx); // JE port (was handle_unpacked_attrib(0, top_idx))
++		}
++		if (je_low) { // JE port: statistics
++			for (int i = 0; i < p->attr_num; i++)
++				if (je_copied & (1u << i))
++					vgl_je_stat_below_low_bytes += je_low * streams[i].stride;
+ 		}
+ 	}
+ #endif
+@@ -1635,16 +1873,17 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 
+ 	// Uploading new vertex program
++	vgl_je_mark(VGL_JE_ST_VERTPROG); // JE port
+ 	patch_vertex_program(p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	vertex_layout_cache_insert(p, VERTEX_LAYOUT_ELEMENTS, (uint8_t)index_type, is_packed, is_full_vbo, attributes, streams);
+-#endif
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
+ 
+ 	// Uploading both fragment and vertex uniforms data
++	vgl_je_mark(VGL_JE_ST_UNIFORMS); // JE port
+ 	upload_uniforms();
++	vgl_je_call_draw_hook() // JE port
+ 
+ 	// Uploading vertex streams
++	vgl_je_mark(VGL_JE_ST_STREAMS); // JE port
+ 	for (int i = 0; i < p->attr_num; i++) {
+ 		uint8_t attr_idx = p->attr_map[i];
+ 		GLboolean is_active = (cur_vao->vertex_attrib_state & (1 << attr_idx)) ? GL_TRUE : GL_FALSE;
+@@ -2002,6 +2241,14 @@ void glCompileShader(GLuint handle) {
+ 	uint64_t hash = XXH3_64bits(s->source, s->size);
+ 	uint8_t subdir_hash = hash >> 56;
+ 	sprintf(fname, "%s/%s/%02X/%llX.gxp", vgl_shader_cache_path, s->type == GL_VERTEX_SHADER ? "v" : "f", subdir_hash, hash);
++	uint32_t je_sz = 0;
++	void *je_buf = vgl_je_shader_cache_get ? vgl_je_shader_cache_get(fname, &je_sz) : NULL;
++	if (je_buf) {
++		vgl_free(s->source);
++		s->source = NULL;
++		unserialize_shader(je_buf, je_sz, s, GL_FALSE);
++		return;
++	}
+ 	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
+ 	if (f >= 0) {
+ 		vgl_free(s->source);
+@@ -2120,9 +2367,6 @@ GLuint glCreateProgram(void) {
+ 		if (!(progs[i - 1].status)) {
+ 			res = i--;
+ 			progs[i].status = PROG_UNLINKED;
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-			progs[i].vertex_layout_version = ++vertex_program_layout_current_ver;
+-#endif
+ 			progs[i].attr_num = 0;
+ #ifdef ENABLE_LEGACY_PIPELINE
+ 			progs[i].attr_mode = VGL_ATTRIB_REGULAR;
+@@ -2361,9 +2605,6 @@ void glLinkProgram(GLuint progr) {
+ 
+ 	// Grabbing passed program
+ 	program *p = &progs[progr - 1];
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	p->vertex_layout_version = ++vertex_program_layout_current_ver;
+-#endif
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (glsl_sema_mode == VGL_MODE_POSTPONED) {
+ 		if (!(p->fshader->prog || (p->fshader->is_glsl && p->fshader->source)) || !(p->vshader->prog || (p->vshader->is_glsl && p->vshader->source))) {
+@@ -2388,8 +2629,12 @@ void glLinkProgram(GLuint progr) {
+ 			uint64_t hash = XXH3_64bits(p->vshader->source, p->vshader->size);
+ 			uint8_t subdir_hash = hash >> 56;
+ 			sprintf(vert_fname, "%s/v/%02X/%llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(vert_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
++			uint32_t je_sz = 0;
++			void *je_buf = vgl_je_shader_cache_get ? vgl_je_shader_cache_get(vert_fname, &je_sz) : NULL;
++			SceUID f = je_buf ? -1 : sceIoOpen(vert_fname, SCE_O_RDONLY, 0777);
++			if (je_buf) {
++				unserialize_shader(je_buf, je_sz, p->vshader, GL_TRUE);
++			} else if (f >= 0) {
+ 				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+ 				sceIoLseek(f, 0, SCE_SEEK_SET);
+ 				void *buf = vglMalloc(sz);
+@@ -2403,8 +2648,12 @@ void glLinkProgram(GLuint progr) {
+ 			uint64_t hash = XXH3_64bits(p->fshader->source, p->fshader->size);
+ 			uint8_t subdir_hash = hash >> 56;
+ 			sprintf(frag_fname, "%s/f/%02X/%llX.gxp", vgl_shader_cache_path, subdir_hash, hash);
+-			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
+-			if (f >= 0) {
++			uint32_t je_sz = 0;
++			void *je_buf = vgl_je_shader_cache_get ? vgl_je_shader_cache_get(frag_fname, &je_sz) : NULL;
++			SceUID f = je_buf ? -1 : sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
++			if (je_buf) {
++				unserialize_shader(je_buf, je_sz, p->fshader, GL_TRUE);
++			} else if (f >= 0) {
+ 				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+ 				sceIoLseek(f, 0, SCE_SEEK_SET);
+ 				void *buf = vglMalloc(sz);
+@@ -2665,6 +2914,159 @@ void glLinkProgram(GLuint progr) {
+ 	}
+ }
+ 
++/*
++ * JE port: introspection helpers for the Jade Empire loader (its GL glue, the
++ * GPU frame capture and the texture patches read vitaGL state through these).
++ * They only read state: programs are looked up by name (1-based, PROG_LINKED),
++ * textures by name in texture_slots, buffers by their GL name (the vbo).
++ */
++
++// Size of what draws go to: the bound framebuffer's, or the display's
++void vglJeWriteTargetSize(int *w, int *h) {
++	if (active_write_fb) {
++		*w = active_write_fb->width;
++		*h = active_write_fb->height;
++	} else {
++		*w = DISPLAY_WIDTH;
++		*h = DISPLAY_HEIGHT;
++	}
++}
++
++// JE port (v0.1.35, the loader's GL thread): sets the client address (or
++// buffer offset) of a vertex attribute without touching anything else, and
++// returns the one it had; draws of data copied away from the game's memory
++// point the attribute at the copy and put the game's address back after
++uint32_t vgl_je_attrib_offset_swap(GLuint index, uint32_t offset) {
++	if (index >= VERTEX_ATTRIBS_NUM)
++		return 0;
++	uint32_t old = cur_vao->vertex_attrib_offsets[index];
++	cur_vao->vertex_attrib_offsets[index] = offset;
++	return old;
++}
++
++// JE port (v0.1.36): the size the last glVertexAttrib* gave attribute index
++// (what glGetVertexAttribiv reports as its size while its array is off); the
++// loader's state copy reads it also for attributes whose array is on
++GLint vgl_je_attrib_cur_size(GLuint index) {
++	if (index >= VERTEX_ATTRIBS_NUM)
++		return -1;
++	return cur_vao->vertex_attrib_size[index];
++}
++
++// JE port (v0.1.35): the vertex attributes a linked program reads (bit i for
++// attribute i, as glVertexAttribPointer numbers them); 0 when not linked
++uint32_t vgl_je_program_attr_mask(GLuint prog) {
++	if (prog - 1 >= MAX_CUSTOM_PROGRAMS)
++		return 0;
++	program *p = &progs[prog - 1];
++	if (p->status != PROG_LINKED)
++		return 0;
++	uint32_t mask = 0;
++	for (int i = 0; i < p->attr_num; i++)
++		mask |= 1u << p->attr_map[i];
++	return mask;
++}
++
++// Compiled GXM programs of a linked program (NULL when there is none)
++void vglJeProgramGxp(GLuint prog, const SceGxmProgram **vp, const SceGxmProgram **fp) {
++	*vp = *fp = NULL;
++	if (prog - 1 >= MAX_CUSTOM_PROGRAMS)
++		return;
++	program *p = &progs[prog - 1];
++	if (p->status != PROG_LINKED)
++		return;
++	*vp = p->vshader ? p->vshader->prog : NULL;
++	*fp = p->fshader ? p->fshader->prog : NULL;
++}
++
++// Default uniform buffers of a linked program
++void vglJeProgramUniformBuffers(GLuint prog, void **vbuf, void **fbuf) {
++	*vbuf = *fbuf = NULL;
++	if (prog - 1 >= MAX_CUSTOM_PROGRAMS)
++		return;
++	program *p = &progs[prog - 1];
++	if (p->status != PROG_LINKED)
++		return;
++	*vbuf = p->unif_vbuffer;
++	*fbuf = p->unif_fbuffer;
++}
++
++// Texture unit bound to a sampler parameter of a linked program (-1 if none)
++int vglJeProgramSamplerUnit(GLuint prog, const SceGxmProgramParameter *param) {
++	if (prog - 1 >= MAX_CUSTOM_PROGRAMS)
++		return -1;
++	program *p = &progs[prog - 1];
++	if (p->status != PROG_LINKED)
++		return -1;
++	for (uint32_t i = 0; i < p->frag_uniforms_num; i++) {
++		if (p->frag_uniforms[i].ptr == param && p->frag_uniforms[i].type != UNIFORM_DATA)
++			return p->frag_uniforms[i].sampler_index;
++	}
++	for (uint32_t i = 0; i < p->vert_uniforms_num; i++) {
++		if (p->vert_uniforms[i].ptr == param && p->vert_uniforms[i].type != UNIFORM_DATA)
++			return p->vert_uniforms[i].sampler_index;
++	}
++	return -1;
++}
++
++// Program parameter of a uniform location
++const SceGxmProgramParameter *vglJeUniformParam(GLint location) {
++	if (location == -1 || location == 0)
++		return NULL;
++	uniform *u = (uniform *)get_uniform_from_ptr(location, NULL);
++	return u->ptr;
++}
++
++// GL state of a texture (storage, size, format, filters, wrap modes); 0 when it has no storage
++int vglJeTextureState(GLuint tex, void **data, uint32_t *w, uint32_t *h, uint32_t *fmt, GLenum *min_filter, GLenum *mag_filter, GLenum *wrap_s, GLenum *wrap_t, GLboolean *mipmaps) {
++	if (tex >= TEXTURES_NUM)
++		return 0;
++	texture *t = &texture_slots[tex];
++	if (t->status != TEX_VALID)
++		return 0;
++	*data = vglGetTexData(&t->gxm_tex);
++	if (!*data)
++		return 0;
++	vglGetTexSizes(&t->gxm_tex, w, h);
++	*fmt = vglGetTexFormat(&t->gxm_tex);
++	*mipmaps = t->use_mips && t->mip_count > 1;
++	if (t->min_filter == SCE_GXM_TEXTURE_FILTER_POINT) {
++		*min_filter = GL_NEAREST;
++		if (*mipmaps)
++			*min_filter = t->mip_filter == SCE_GXM_TEXTURE_MIP_FILTER_ENABLED ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST;
++	} else {
++		*min_filter = GL_LINEAR;
++		if (*mipmaps)
++			*min_filter = t->mip_filter == SCE_GXM_TEXTURE_MIP_FILTER_ENABLED ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST;
++	}
++	*mag_filter = t->mag_filter != SCE_GXM_TEXTURE_FILTER_POINT ? GL_LINEAR : GL_NEAREST;
++	*wrap_s = t->u_mode == SCE_GXM_TEXTURE_ADDR_MIRROR ? GL_MIRRORED_REPEAT : ((t->u_mode == SCE_GXM_TEXTURE_ADDR_REPEAT || t->u_mode == SCE_GXM_TEXTURE_ADDR_REPEAT_IGNORE_BORDER) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
++	*wrap_t = t->v_mode == SCE_GXM_TEXTURE_ADDR_MIRROR ? GL_MIRRORED_REPEAT : ((t->v_mode == SCE_GXM_TEXTURE_ADDR_REPEAT || t->v_mode == SCE_GXM_TEXTURE_ADDR_REPEAT_IGNORE_BORDER) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
++	return 1;
++}
++
++// Size and GXM format of a texture; returns the mip levels its storage holds (0: no storage)
++int vglJeTextureInfo(GLuint tex, uint32_t *w, uint32_t *h, uint32_t *fmt) {
++	if (tex >= TEXTURES_NUM)
++		return 0;
++	texture *t = &texture_slots[tex];
++	if (t->status != TEX_VALID || !t->data)
++		return 0;
++	vglGetTexSizes(&t->gxm_tex, w, h);
++	*fmt = vglGetTexFormat(&t->gxm_tex);
++	return t->je_mip_cap;
++}
++
++// Storage of a buffer object; 0 when it has none
++int vglJeBufferStorage(GLuint buffer, void **ptr, int32_t *size) {
++	vbo *gpu_buf = (vbo *)buffer;
++	if (!gpu_buf || !gpu_buf->ptr || gpu_buf->size <= 0)
++		return 0;
++	*ptr = gpu_buf->ptr;
++	*size = gpu_buf->size;
++	return 1;
++}
++
+ void glUseProgram(GLuint prog) {
+ 	THREAD_SAFE()
+ 
+@@ -2788,6 +3190,21 @@ GLint glGetUniformLocation(GLuint prog, const GLchar *name) {
+ 		dirty_shader_frag_unifs = GL_TRUE; \
+ 	}
+ 
++// JE: uploads longer than the uniform array are clamped to its size (and logged
++// a few times) instead of writing past the array into the next uniforms
++static uint32_t vgl_je_clamp_logs = 0;
++static inline __attribute__((always_inline)) GLsizei vgl_je_clamp_count(uniform *u, GLsizei count) {
++	uint32_t size = sceGxmProgramParameterGetArraySize(u->ptr);
++	if (__builtin_expect(size && size < count, 0)) {
++		if (vgl_je_clamp_logs++ < 8)
++			vgl_log("%s:%d %s: upload of %d elements to %s (array of %u) clamped.\n", __FILE__, __LINE__, __func__,
++				count, sceGxmProgramParameterGetName(u->ptr), size);
++		// (an upload past the array would overwrite the uniforms after it)
++		count = size;
++	}
++	return count;
++}
++
+ inline void glUniform1i(GLint location, GLint v0) {
+ 	THREAD_SAFE()
+ 
+@@ -2826,6 +3243,8 @@ inline void glUniform1iv(GLint location, GLsizei count, const GLint *value) {
+ 	if (u->type != UNIFORM_DATA) { // Sampler
+ 		u->sampler_index = value[0];
+ 	} else { // Regular Uniform
++		// JE port: no more elements than the uniform array holds
++		count = vgl_je_clamp_count(u, count);
+ 		vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_S32, 1, count)
+ 	}
+ }
+@@ -2865,6 +3284,8 @@ inline void glUniform1fv(GLint location, GLsizei count, const GLfloat *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	// JE port: no more elements than the uniform array holds
++	count = vgl_je_clamp_count(u, count);
+ 	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_F32, 1, count)
+ }
+ 
+@@ -2904,6 +3325,8 @@ inline void glUniform2iv(GLint location, GLsizei count, const GLint *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	// JE port: no more elements than the uniform array holds
++	count = vgl_je_clamp_count(u, count);
+ 	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_S32, 2, count)
+ }
+ 
+@@ -2943,6 +3366,8 @@ inline void glUniform2fv(GLint location, GLsizei count, const GLfloat *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	// JE port: no more elements than the uniform array holds
++	count = vgl_je_clamp_count(u, count);
+ 	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_F32, 2, count)
+ }
+ 
+@@ -2982,6 +3407,8 @@ inline void glUniform3iv(GLint location, GLsizei count, const GLint *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	// JE port: no more elements than the uniform array holds
++	count = vgl_je_clamp_count(u, count);
+ 	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_S32, 3, count)
+ }
+ 
+@@ -3021,6 +3448,8 @@ inline void glUniform3fv(GLint location, GLsizei count, const GLfloat *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	// JE port: no more elements than the uniform array holds
++	count = vgl_je_clamp_count(u, count);
+ 	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_F32, 3, count)
+ }
+ 
+@@ -3060,7 +3489,9 @@ inline void glUniform4iv(GLint location, GLsizei count, const GLint *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
+-	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_S32, 4, 1)
++	// JE port: no more elements than the uniform array holds
++	count = vgl_je_clamp_count(u, count);
++	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_S32, 4, count)
+ }
+ 
+ void glProgramUniform4iv(GLuint prog, GLint location, GLsizei count, const GLint *value) {
+@@ -3099,6 +3530,8 @@ inline void glUniform4fv(GLint location, GLsizei count, const GLfloat *value) {
+ 	uniform *u = (uniform *)get_uniform_from_ptr(location, &offs);
+ 
+ 	// Setting passed value to desired uniform
++	// JE port: no more elements than the uniform array holds
++	count = vgl_je_clamp_count(u, count);
+ 	vgl_fill_uniform_data(value, SCE_GXM_PARAMETER_TYPE_F32, 4, count)
+ }
+ 
+@@ -3193,15 +3626,7 @@ void glEnableVertexAttribArray(GLuint index) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE)
+ 	}
+ #endif
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint32_t bit = 1 << index;
+-	if (!(cur_vao->vertex_attrib_state & bit)) {
+-		cur_vao->vertex_attrib_state |= bit;
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#else
+ 	cur_vao->vertex_attrib_state |= (1 << index);
+-#endif
+ }
+ 
+ void glDisableVertexAttribArray(GLuint index) {
+@@ -3212,15 +3637,7 @@ void glDisableVertexAttribArray(GLuint index) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE)
+ 	}
+ #endif
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint32_t bit = 1 << index;
+-	if (cur_vao->vertex_attrib_state & bit) {
+-		cur_vao->vertex_attrib_state &= ~bit;
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#else
+ 	cur_vao->vertex_attrib_state &= ~(1 << index);
+-#endif
+ }
+ 
+ void glGetVertexAttribPointerv(GLuint index, GLenum pname, void **pointer) {
+@@ -3245,13 +3662,6 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
+ 	}
+ #endif
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint32_t old_offset = cur_vao->vertex_attrib_offsets[index];
+-	uint32_t old_vbo = cur_vao->vertex_attrib_vbo[index];
+-	SceGxmAttributeFormat old_format = cur_vao->vertex_attrib_config[index].format;
+-	uint8_t old_component_count = cur_vao->vertex_attrib_config[index].componentCount;
+-	uint16_t old_stride = cur_vao->vertex_stream_config[index].stride;
+-#endif
+ 	cur_vao->vertex_attrib_offsets[index] = (uint32_t)pointer;
+ 	cur_vao->vertex_attrib_vbo[index] = vertex_array_unit;
+ 
+@@ -3294,11 +3704,6 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
+ 	}
+ 	attributes->componentCount = size;
+ 	streams->stride = stride ? stride : bpe * size;
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (old_offset != cur_vao->vertex_attrib_offsets[index] || old_vbo != cur_vao->vertex_attrib_vbo[index] || old_format != attributes->format || old_component_count != attributes->componentCount || old_stride != streams->stride) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ }
+ 
+ void glVertexAttribDivisor(GLuint index, GLuint divisor) {
+@@ -3313,24 +3718,11 @@ void glVertexAttribDivisor(GLuint index, GLuint divisor) {
+ 	}
+ #endif
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint32_t bit = 1 << index;
+-	if (divisor) {
+-		if (!(cur_vao->vertex_attrib_divisor & bit)) {
+-			cur_vao->vertex_attrib_divisor |= bit;
+-			cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-		}
+-	} else if (cur_vao->vertex_attrib_divisor & bit) {
+-		cur_vao->vertex_attrib_divisor &= ~bit;
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#else
+ 	if (divisor) {
+ 		cur_vao->vertex_attrib_divisor |= (1 << index);
+ 	} else {
+ 		cur_vao->vertex_attrib_divisor &= ~(1 << index);
+ 	}
+-#endif
+ }
+ 
+ void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params) {
+@@ -3422,11 +3814,6 @@ void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat *params) {
+ void glVertexAttrib1f(GLuint index, GLfloat v0) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 1) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(1);
+ 	cur_vao->vertex_attrib_size[index] = 1;
+ 	cur_vao->vertex_attrib_value[index][0] = v0;
+@@ -3435,11 +3822,6 @@ void glVertexAttrib1f(GLuint index, GLfloat v0) {
+ void glVertexAttrib2f(GLuint index, GLfloat v0, GLfloat v1) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 2) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(2);
+ 	cur_vao->vertex_attrib_size[index] = 2;
+ 	cur_vao->vertex_attrib_value[index][0] = v0;
+@@ -3449,11 +3831,6 @@ void glVertexAttrib2f(GLuint index, GLfloat v0, GLfloat v1) {
+ void glVertexAttrib3f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 3) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(3);
+ 	cur_vao->vertex_attrib_size[index] = 3;
+ 	cur_vao->vertex_attrib_value[index][0] = v0;
+@@ -3464,11 +3841,6 @@ void glVertexAttrib3f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2) {
+ void glVertexAttrib4f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 4) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(4);
+ 	cur_vao->vertex_attrib_size[index] = 4;
+ 	cur_vao->vertex_attrib_value[index][0] = v0;
+@@ -3480,11 +3852,6 @@ void glVertexAttrib4f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat
+ void glVertexAttrib1fv(GLuint index, const GLfloat *v) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 1) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(1);
+ 	cur_vao->vertex_attrib_size[index] = 1;
+ 	cur_vao->vertex_attrib_value[index][0] = v[0];
+@@ -3493,11 +3860,6 @@ void glVertexAttrib1fv(GLuint index, const GLfloat *v) {
+ void glVertexAttrib2fv(GLuint index, const GLfloat *v) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 2) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(2);
+ 	cur_vao->vertex_attrib_size[index] = 2;
+ 	cur_vao->vertex_attrib_value[index][0] = v[0];
+@@ -3507,11 +3869,6 @@ void glVertexAttrib2fv(GLuint index, const GLfloat *v) {
+ void glVertexAttrib3fv(GLuint index, const GLfloat *v) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 3) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(3);
+ 	cur_vao->vertex_attrib_size[index] = 3;
+ 	cur_vao->vertex_attrib_value[index][0] = v[0];
+@@ -3522,11 +3879,6 @@ void glVertexAttrib3fv(GLuint index, const GLfloat *v) {
+ void glVertexAttrib4fv(GLuint index, const GLfloat *v) {
+ 	THREAD_SAFE()
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	if (cur_vao->vertex_attrib_size[index] != 4) {
+-		cur_vao->vertex_layout_version = ++vertex_layout_cur_ver;
+-	}
+-#endif
+ 	cur_vao->vertex_attrib_value[index] = reserve_attrib_pool(4);
+ 	cur_vao->vertex_attrib_size[index] = 4;
+ 	cur_vao->vertex_attrib_value[index][0] = v[0];
+@@ -3598,12 +3950,8 @@ void glBindAttribLocation(GLuint prog, GLuint index, const GLchar *name) {
+ 	
+ 	// Set new binding to the requested attribute
+ 	p->attr[index].regIndex = attr_index;
+-	if (p->attr_highest_idx <= index) {
++	if (p->attr_highest_idx <= index)
+ 		p->attr_highest_idx = index + 1;
+-	}
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	p->vertex_layout_version = ++vertex_program_layout_current_ver;
+-#endif
+ }
+ 
+ GLint glGetAttribLocation(GLuint prog, const GLchar *name) {
+@@ -3972,3 +4320,24 @@ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary
+ 	sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, s->prog, &s->id);
+ 	s->unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(s->prog);
+ }
++
++/* Jade Empire port: the names the loader uses for the client vertex array
++ * statistics (loader/vitagl_je.h, vitaGL.h). Aliases of the vgl_je_stat_* counters.
++ * UNSURE: vglJeProgramUniformBuffers, vglJeProgramSamplerUnit, vglJeUniformParam,
++ * vglJeTextureState and vglJeBufferStorage are names of mine (only the capture
++ * code of the 0.1.20 loader called them); vglJeWriteTargetSize, vglJeProgramGxp
++ * and vglJeTextureInfo are the remembered names. */
++extern uint64_t vgl_je_cva_borrowed_bytes __attribute__((alias("vgl_je_stat_shared_bytes")));
++extern uint64_t vgl_je_cva_copied_bytes __attribute__((alias("vgl_je_stat_copy_bytes")));
++extern uint64_t vgl_je_cva_below_low_bytes __attribute__((alias("vgl_je_stat_below_low_bytes")));
++extern uint64_t vgl_je_cva_repeat_bytes __attribute__((alias("vgl_je_stat_repeat_bytes")));
++extern uint64_t vgl_je_cva_samefr_bytes __attribute__((alias("vgl_je_stat_samefr_bytes")));
++extern uint64_t vgl_je_cva_vc_hit_bytes __attribute__((alias("vgl_je_stat_vc_hit_bytes")));
++extern uint64_t vgl_je_cva_vc_new_bytes __attribute__((alias("vgl_je_stat_vc_new_bytes")));
++extern uint64_t vgl_je_cva_vc_full __attribute__((alias("vgl_je_stat_vc_full")));
++extern uint32_t vgl_je_cva_scanned_client __attribute__((alias("vgl_je_stat_idx_client")));
++extern uint64_t vgl_je_cva_scanned_indices __attribute__((alias("vgl_je_stat_idx_scanned")));
++extern uint32_t vgl_je_cva_max_remembered __attribute__((alias("vgl_je_stat_idx_hits")));
++extern uint32_t vgl_je_cva_checks __attribute__((alias("vgl_je_stat_idx_checks")));
++extern uint32_t vgl_je_cva_wrong __attribute__((alias("vgl_je_stat_idx_wrong")));
++extern uint32_t vgl_je_cva_scanned_buffer __attribute__((alias("vgl_je_stat_idx_misses")));
+diff --git a/source/draw.c b/source/draw.c
+index e9e6c8c..932149e 100644
+--- a/source/draw.c
++++ b/source/draw.c
+@@ -24,6 +24,7 @@
+ #include "vitaGL.h"
+ 
+ GLboolean prim_is_non_native = GL_FALSE; // Flag for when a primitive not supported natively by sceGxm is used
++volatile uint8_t vgl_je_stage = VGL_JE_ST_NONE; // JE port: which part of a draw call the game thread is in (shared.h)
+ 
+ #ifndef INDICES_DRAW_SPEEDHACK
+ #define setup_elements_indices(type_t) \
+@@ -154,6 +155,7 @@ GLboolean prim_is_non_native = GL_FALSE; // Flag for when a primitive not suppor
+ 
+ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+ 	THREAD_SAFE()
++	vgl_je_mark(VGL_JE_ST_ENTRY); // JE port
+ 
+ #ifdef HAVE_DLISTS
+ 	// Enqueueing function to a display list if one is being compiled
+@@ -175,8 +177,10 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+ 	if (cur_program != 0)
+ 		is_draw_legal = _glDrawArrays_CustomShadersIMPL(first, count, GL_FALSE);
+ 	else {
+-		if (!(ffp_vertex_attrib_state & (1 << 0)))
++		if (!(ffp_vertex_attrib_state & (1 << 0))) {
++			vgl_je_mark(VGL_JE_ST_NONE); // JE port
+ 			return;
++		}
+ 		_glDrawArrays_FixedFunctionIMPL(first, count);
+ 	}
+ 
+@@ -211,9 +215,11 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+ 			vgl_log("%s:%d Attempting to draw a model with glDrawArrays which is too big! Consider increasing MAX_IDX_NUMBER value... (Max requested index: %d)\n", __FILE__, __LINE__, count - 1);
+ 		}
+ #endif
++		vgl_je_mark(VGL_JE_ST_GXMDRAW); // JE port
+ 		sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
+ 	}
+ 	restore_polygon_mode(gxm_p);
++	vgl_je_mark(VGL_JE_ST_NONE); // JE port
+ }
+ 
+ void glMultiDrawArrays(GLenum mode, const GLint *first, const GLsizei *count, GLsizei drawcount) {
+@@ -330,6 +336,7 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei prim
+ 
+ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_indices) {
+ 	THREAD_SAFE()
++	vgl_je_mark(VGL_JE_ST_ENTRY); // JE port
+ 
+ #ifdef HAVE_DLISTS
+ 	// Enqueueing function to a display list if one is being compiled
+@@ -367,8 +374,10 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
+ 	if (cur_program != 0)
+ 		is_draw_legal = _glDrawElements_CustomShadersIMPL(src, count, 0, 0, type != GL_UNSIGNED_INT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+ 	else {
+-		if (!(ffp_vertex_attrib_state & (1 << 0)))
++		if (!(ffp_vertex_attrib_state & (1 << 0))) {
++			vgl_je_mark(VGL_JE_ST_NONE); // JE port
+ 			return;
++		}
+ 		_glDrawElements_FixedFunctionIMPL(src, count, 0, 0, type != GL_UNSIGNED_INT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+ 	}
+ 
+@@ -376,18 +385,23 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
+ 	if (is_draw_legal)
+ #endif
+ 	{
++		vgl_je_mark(VGL_JE_ST_INDICES); // JE port
+ 		if (type == GL_UNSIGNED_SHORT) {
+ 			setup_elements_indices(uint16_t);
++			vgl_je_mark(VGL_JE_ST_GXMDRAW); // JE port
+ 			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
+ 		} else if (type == GL_UNSIGNED_INT) {
+ 			setup_elements_indices(uint32_t);
++			vgl_je_mark(VGL_JE_ST_GXMDRAW); // JE port
+ 			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U32, ptr, count);
+ 		} else {
+ 			setup_8bit_elements_indices();
++			vgl_je_mark(VGL_JE_ST_GXMDRAW); // JE port
+ 			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
+ 		}
+ 	}
+ 	restore_polygon_mode(gxm_p);
++	vgl_je_mark(VGL_JE_ST_NONE); // JE port
+ }
+ 
+ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_indices, GLint baseVertex) {
+@@ -437,6 +451,7 @@ void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLv
+ 
+ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *gl_indices) {
+ 	THREAD_SAFE()
++	vgl_je_mark(VGL_JE_ST_ENTRY); // JE port
+ 
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
+@@ -460,8 +475,10 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
+ 	if (cur_program != 0)
+ 		is_draw_legal = _glDrawElements_CustomShadersIMPL(src, count, end + 1, 0, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+ 	else {
+-		if (!(ffp_vertex_attrib_state & (1 << 0)))
++		if (!(ffp_vertex_attrib_state & (1 << 0))) {
++			vgl_je_mark(VGL_JE_ST_NONE); // JE port
+ 			return;
++		}
+ 		_glDrawElements_FixedFunctionIMPL(src, count, end + 1, 0, type == GL_UNSIGNED_SHORT ? SCE_GXM_INDEX_SOURCE_INDEX_16BIT : SCE_GXM_INDEX_SOURCE_INDEX_32BIT);
+ 	}
+ 
+@@ -469,17 +486,21 @@ void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, G
+ 	if (is_draw_legal)
+ #endif
+ 	{
++		vgl_je_mark(VGL_JE_ST_INDICES); // JE port
+ 		if (type == GL_UNSIGNED_INT) {
+ 			setup_elements_indices(uint32_t);
++			vgl_je_mark(VGL_JE_ST_GXMDRAW); // JE port
+ 			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U32, ptr, count);
+ 		}
+ 		else
+ 		{
+ 			setup_elements_indices(uint16_t);
++			vgl_je_mark(VGL_JE_ST_GXMDRAW); // JE port
+ 			sceGxmDraw(gxm_context, gxm_p, SCE_GXM_INDEX_FORMAT_U16, ptr, count);
+ 		}
+ 	}
+ 	restore_polygon_mode(gxm_p);
++	vgl_je_mark(VGL_JE_ST_NONE); // JE port
+ }
+ 
+ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, void *gl_indices, GLint baseVertex) {
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index 15e59ea..835265e 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -277,12 +277,14 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
+ 				fb->tex = NULL;
+ 			}
+ 			if (fb->target) {
+-				mark_rt_as_dirty(fb->target);
++				vgl_je_rt_release(fb->target);
++				fb->target = NULL;
+ 			}
+ #ifndef DEPTH_STENCIL_HACK
+ 			if (fb->depthbuffer_ptr) {
+-				mark_as_dirty(fb->depthbuffer_ptr->depthData);
++				vgl_je_depth_release(fb->depthbuffer_ptr);
+ 			}
++			fb->depthbuffer_ptr = NULL;
+ #endif
+ 		}
+ 	}
+@@ -365,7 +367,7 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+ 	// Discarding any previously bound hidden depth buffers
+ 	if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+-		mark_as_dirty(fb->depthbuffer_ptr->depthData);
++		vgl_je_depth_release(fb->depthbuffer_ptr);
+ #endif
+ 	}
+ 	fb->depthbuffer_ptr = NULL;
+@@ -397,7 +399,7 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
+ 	// Discarding any previously bound hidden depth buffers
+ 	if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+-		mark_as_dirty(fb->depthbuffer_ptr->depthData);
++		vgl_je_depth_release(fb->depthbuffer_ptr);
+ #endif
+ 		fb->depthbuffer_ptr = NULL;
+ 	}
+diff --git a/source/gxm.c b/source/gxm.c
+index 4cbb40b..09e8e1a 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -51,6 +51,10 @@ SceGxmSyncObject *gxm_sync_objects[DISPLAY_MAX_BUFFER_COUNT]; // Display sync ob
+ unsigned int gxm_front_buffer_index = 0; // Display front buffer id
+ unsigned int gxm_back_buffer_index; // Display back buffer id
+ static void (*vgl_display_cb)(void *framebuf) = NULL; // Additional custom callback used inside display queue callback
++volatile uint32_t vgl_stat_flips; // JE port: display flips queued to sceDisplay, read by the loader
++void *vgl_je_last_flip; // JE port: address of the last buffer flipped to
++uint32_t vgl_je_flip_fails; // JE port: failed sceDisplaySetFrameBuf calls
++uint32_t vgl_je_flip_last_error; // JE port: error of the last failed one
+ 
+ static void *gxm_shader_patcher_buffer_addr; // Shader PAtcher buffer memblock starting address
+ static void *gxm_shader_patcher_vertex_usse_addr; // Shader Patcher vertex USSE memblock starting address
+@@ -66,7 +70,7 @@ GLboolean dirty_framebuffer = GL_FALSE; // Flag whether current in use framebuff
+ GLboolean dirty_query = GL_FALSE; // Flag whether occlusion queries needs results
+ static GLboolean needs_end_scene = GL_FALSE; // Flag for gxm end scene requirement at scene reset
+ static GLboolean needs_scene_reset = GL_TRUE; // Flag for when a scene reset is required
+-static GLboolean scene_not_flushed = GL_FALSE; // Flag for when a scene had been forcibly flushed as last operation
++static int je_display_scene_logs = 0; // JE: display scenes logged so far
+ 
+ SceGxmContext *gxm_context; // sceGxm context instance
+ GLenum vgl_error = GL_NO_ERROR; // Error returned by glGetError
+@@ -227,6 +231,161 @@ void __mark_rt_as_dirty(render_target *rt) {
+ }
+ #endif
+ 
++// JE: render targets and depth-stencil buffers of framebuffers are pooled by size
++// instead of being created and garbage collected for every framebuffer
++#define JE_RT_POOL_SIZE 32 // Maximum number of pooled framebuffer render targets
++#define JE_DEPTH_POOL_SIZE 24 // Maximum number of pooled depth-stencil buffers
++typedef struct {
++	SceGxmRenderTarget *rt;
++	int w;
++	int h;
++	GLboolean in_use;
++} je_rt_entry;
++typedef struct {
++	uint32_t w;
++	uint32_t h;
++	uint32_t stride;
++	void *depth;
++	void *stencil;
++} je_depth_entry;
++static int je_rt_pool_num = 0;
++static je_rt_entry je_rt_pool[JE_RT_POOL_SIZE];
++static int je_depth_pool_num = 0;
++static je_depth_entry je_depth_pool[JE_DEPTH_POOL_SIZE];
++uint32_t vgl_stat_rt_creates, vgl_stat_rt_reuses, vgl_stat_gc_overflows; // JE port: pool statistics, read by the loader
++uint32_t vgl_stat_depth_allocs, vgl_stat_depth_reuses;
++// Render target of the given size, from the pool if a free one exists
++SceGxmRenderTarget *vgl_je_rt_get(int w, int h) {
++	for (int i = 0; i < je_rt_pool_num; i++) {
++		if (!je_rt_pool[i].in_use && je_rt_pool[i].w == w && je_rt_pool[i].h == h) {
++			vgl_stat_rt_reuses++;
++			je_rt_pool[i].in_use = GL_TRUE;
++			return je_rt_pool[i].rt;
++		}
++	}
++	SceGxmRenderTarget *rt = NULL;
++	int r = setup_render_target(&rt, w, h, gxm_fbo_rt_size);
++	vgl_stat_rt_creates++;
++	if (r) {
++		vgl_log("%s:%d Failed to create a rendertarget of size %dx%d (%s).\n", __FILE__, __LINE__, w, h, get_gxm_error_literal(r));
++		return NULL;
++	}
++
++	// New render target: pooled if there is room
++	vgl_log("%s:%d JE pool: new render target %dx%d (%d pooled)\n", __FILE__, __LINE__, w, h, je_rt_pool_num + 1);
++
++	int i;
++	if (je_rt_pool_num < JE_RT_POOL_SIZE)
++		i = je_rt_pool_num++;
++	else {
++		// Pool full: a free entry hands its render target to the garbage collector
++		for (i = 0; i < JE_RT_POOL_SIZE; i++) {
++			if (!je_rt_pool[i].in_use)
++				break;
++		}
++		if (i == JE_RT_POOL_SIZE)
++			return rt;
++		mark_rt_as_dirty(je_rt_pool[i].rt);
++	}
++	je_rt_pool[i].rt = rt;
++	je_rt_pool[i].w = w;
++	je_rt_pool[i].h = h;
++	je_rt_pool[i].in_use = GL_TRUE;
++	return rt;
++}
++
++// Gives a render target back to the pool (or to the garbage collector if not pooled)
++void vgl_je_rt_release(SceGxmRenderTarget *rt) {
++	if (!rt)
++		return;
++	for (int i = 0; i < je_rt_pool_num; i++) {
++		if (je_rt_pool[i].rt == rt) {
++			je_rt_pool[i].in_use = GL_FALSE;
++			return;
++		}
++	}
++	mark_rt_as_dirty(rt);
++}
++
++// JE: depth-stencil buffer of the given size for a framebuffer, shared through the pool
++void vgl_je_depth_get(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil) {
++	for (int i = 0; i < je_depth_pool_num; i++) {
++		je_depth_entry *e = &je_depth_pool[i];
++		if (e->w == w && e->h == h) {
++			vglDepthStencilSurfaceInit(surface, has_stencil ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M,
++				SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR, e->stride, e->depth, has_stencil ? e->stencil : NULL);
++			vgl_stat_depth_reuses++;
++			return;
++		}
++	}
++	vgl_stat_depth_allocs++;
++
++	// Pool full: a private buffer like stock vitaGL makes
++	if (je_depth_pool_num == JE_DEPTH_POOL_SIZE) {
++		init_depth_stencil_buffer(w, h, surface, has_stencil);
++		return;
++	}
++
++	// Pooled buffers always get a stencil surface so any framebuffer of that size can use them
++	unsigned int depth_stencil_width = VGL_ALIGN(w, SCE_GXM_TILE_SIZEX);
++	unsigned int depth_stencil_height = VGL_ALIGN(h, SCE_GXM_TILE_SIZEY);
++	unsigned int depth_stencil_samples = depth_stencil_width * depth_stencil_height;
++	if (msaa_mode == SCE_GXM_MULTISAMPLE_2X)
++		depth_stencil_samples *= 2;
++	else if (msaa_mode == SCE_GXM_MULTISAMPLE_4X)
++		depth_stencil_samples *= 4;
++	void *depth_buffer = gpu_alloc_mapped_aligned_for_gpu(SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, 4 * depth_stencil_samples);
++	void *stencil_buffer = gpu_alloc_mapped_aligned_for_gpu(SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, depth_stencil_samples);
++	unsigned int stride = msaa_mode == SCE_GXM_MULTISAMPLE_4X ? depth_stencil_width * 2 : depth_stencil_width;
++	vglDepthStencilSurfaceInit(surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8, SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR, stride, depth_buffer, stencil_buffer);
++	if (!depth_buffer || !stencil_buffer) {
++		vgl_free(depth_buffer);
++		vgl_free(surface->stencilData);
++		init_depth_stencil_buffer(w, h, surface, has_stencil);
++		return;
++	}
++	// Remembering the new buffer: later framebuffers of the same size share it
++	// (the stencil surface is only handed out to those that want one)
++	if (je_depth_pool_num < JE_DEPTH_POOL_SIZE) {
++		je_depth_entry *e = &je_depth_pool[je_depth_pool_num++];
++		e->w = w;
++		e->h = h;
++		e->stride = stride;
++		e->depth = depth_buffer;
++		e->stencil = stencil_buffer;
++	}
++	vgl_log("%s:%d JE pool: new depth-stencil buffer %ux%u (%d pooled)\n", __FILE__, __LINE__, w, h, je_depth_pool_num);
++	if (!has_stencil) {
++		je_depth_entry *e = &je_depth_pool[je_depth_pool_num - 1];
++		vglDepthStencilSurfaceInit(surface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M, SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR, e->stride, e->depth, NULL);
++	}
++}
++
++// Releases a framebuffer depth-stencil buffer: pooled ones stay with the pool
++void vgl_je_depth_release(SceGxmDepthStencilSurface *surface) {
++	if (!surface)
++		return;
++	void *depth = surface->depthData;
++	for (int i = 0; i < je_depth_pool_num; i++) {
++		if (je_depth_pool[i].depth == depth)
++			return;
++	}
++	if (depth)
++		mark_as_dirty(depth);
++	if (surface->stencilData)
++		mark_as_dirty(surface->stencilData);
++}
++
++/* JE port: display path statistics, read by the loader ([perf] display line):
++ * vglSwapBuffers calls and the ones dropped while the splashscreen runs (it
++ * draws on its own thread); display_queue_callback counts the flips and keeps
++ * the last flipped buffer and the last flip error. Render target and
++ * depth-stencil pool statistics are kept by the pool functions above, garbage
++ * collector overflows by mark_as_dirty and mark_rt_as_dirty (mem_utils.h). */
++uint32_t vgl_stat_swaps;
++uint32_t vgl_stat_swaps_splash;
++static int je_swap_logs = 0; // swaps logged so far (vglSwapBuffers)
++
+ // sceGxmShaderPatcher custom allocator
+ static void *shader_patcher_host_alloc_cb(void *user_data, unsigned int size) {
+ 	return vglMalloc(size);
+@@ -259,7 +418,15 @@ static void display_queue_callback(const void *callbackData) {
+ 		vgl_display_cb(cb_data->addr);
+ 
+ 	// Setting sceDisplay framebuffer
+-	sceDisplaySetFrameBuf(&display_fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++	int r = sceDisplaySetFrameBuf(&display_fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
++
++	// JE: flip counters for the loader's [perf] display and [diag] lines
++	vgl_stat_flips++;
++	vgl_je_last_flip = cb_data->addr;
++	if (r < 0) {
++		vgl_je_flip_fails++;
++		vgl_je_flip_last_error = r;
++	}
+ 
+ 	// Performing VSync if enabled
+ 	if (vsync_interval)
+@@ -324,6 +491,7 @@ GLboolean start_shader_compiler(void) {
+ void init_gxm(void) {
+ 	if (gxm_initialized)
+ 		return;
++	vgl_init_mark("init_gxm: loading the shader compiler");
+ 
+ #ifdef HAVE_RAZOR
+ 	// Initializing sceRazor debugger
+@@ -349,6 +517,7 @@ void init_gxm(void) {
+ 		shark_set_warnings_level(SHARK_WARN_HIGH);
+ #endif
+ 	}
++	vgl_init_mark("init_gxm: shader compiler %s", is_shark_online ? "online" : "OFFLINE");
+ 
+ #ifndef HAVE_SINGLE_THREADED_GC
+ 	// Initializing garbage collector
+@@ -358,7 +527,8 @@ void init_gxm(void) {
+ 	pthread_create(&gc_thread, NULL, garbage_collector, NULL);
+ 	pthread_setaffinity_np(gc_thread, 4, &gc_thread_affinity);
+ #else
+-	gc_thread = sceKernelCreateThread("vitaGL Garbage Collector", &garbage_collector, gc_thread_priority, 0x10000, 0, gc_thread_affinity, NULL);
++	// JE port: created through the loader's watchdog, which names and watches the thread
++	gc_thread = wd_create_thread("vitaGL Garbage Collector", &garbage_collector, gc_thread_priority, 0x10000, 0, gc_thread_affinity, NULL);
+ 	sceKernelStartThread(gc_thread, 0, NULL);
+ #endif
+ #endif
+@@ -366,7 +536,9 @@ void init_gxm(void) {
+ 	// Checking if the running application is a system one
+ 	SceAppMgrBudgetInfo info;
+ 	info.size = sizeof(SceAppMgrBudgetInfo);
+-	if (!sceAppMgrGetBudgetInfo(&info)) {
++	int r = sceAppMgrGetBudgetInfo(&info);
++	vgl_init_mark("init_gxm: sceAppMgrGetBudgetInfo -> 0x%x", r);
++	if (!r) {
+ 		system_app_mode = GL_TRUE;
+ 		gxm_display_buffer_count = 2; // Forcing double buffering in system app mode
+ 		if (msaa_mode == SCE_GXM_MULTISAMPLE_NONE) // FIXME: For some reasons, disabling MSAA makes the shader patcher not able to compile fragment programs in sysapp mode...
+@@ -386,7 +558,8 @@ void init_gxm(void) {
+ 	gxm_init_params.parameterBufferSize = gxm_param_buf_size;
+ 
+ 	// Initializing sceGxm
+-	sceGxmVshInitialize(&gxm_init_params);
++	r = sceGxmVshInitialize(&gxm_init_params);
++	vgl_init_mark("init_gxm: sceGxmVshInitialize -> 0x%x (system_app_mode %d, %d display buffers, parameter buffer %u KB)", r, system_app_mode, gxm_display_buffer_count, gxm_param_buf_size / 1024);
+ 	gxm_initialized = GL_TRUE;
+ 
+ #ifdef HAVE_DEVKIT
+@@ -425,7 +598,10 @@ void init_gxm_context(SceGxmContext **ctx, uint8_t ctx_slot) {
+ 	gxm_context_params.fragmentUsseRingBufferOffset = fragment_usse_offset;
+ 
+ 	// Initializing sceGxm context
+-	sceGxmCreateContext(&gxm_context_params, ctx);
++	int ctx_res = sceGxmCreateContext(&gxm_context_params, ctx);
++	vgl_init_mark("GXM context %d -> 0x%x (host mem %p, vdm %p, vertex %p, fragment %p, usse %p)", ctx_slot, ctx_res,
++		gxm_context_params.hostMem, vdm_ring_buffer_addr[ctx_slot], vertex_ring_buffer_addr[ctx_slot],
++		fragment_ring_buffer_addr[ctx_slot], fragment_usse_ring_buffer_addr[ctx_slot]);
+ #ifdef DISABLE_W_CLAMPING
+ 	sceGxmSetWClampEnable(**ctx, SCE_GXM_WCLAMP_MODE_DISABLED);
+ #endif
+@@ -436,7 +612,8 @@ void init_gxm_context(SceGxmContext **ctx, uint8_t ctx_slot) {
+ 
+ void create_display_render_target(void) {
+ 	// Creating render target for the display
+-	setup_render_target(&gxm_render_target, DISPLAY_WIDTH, DISPLAY_HEIGHT, gxm_display_rt_size);
++	int rt_res = setup_render_target(&gxm_render_target, DISPLAY_WIDTH, DISPLAY_HEIGHT, gxm_display_rt_size);
++	vgl_init_mark("display render target %dx%d -> 0x%x", DISPLAY_WIDTH, DISPLAY_HEIGHT, rt_res);
+ }
+ 
+ void init_display_color_surfaces(GLboolean is_swap) {
+@@ -524,6 +701,12 @@ void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface
+ 
+ void init_display_depth_stencil_surfaces(void) {
+ 	init_depth_stencil_buffer(DISPLAY_WIDTH, DISPLAY_HEIGHT, &gxm_depth_stencil_surface, GL_TRUE);
++	// JE port: the display depth-stencil buffer joins the pool (framebuffers of the display size share it)
++	if (je_depth_pool_num < JE_DEPTH_POOL_SIZE && gxm_depth_stencil_surface.depthData && gxm_depth_stencil_surface.stencilData) {
++		je_depth_entry e = {DISPLAY_WIDTH, DISPLAY_HEIGHT, msaa_mode == SCE_GXM_MULTISAMPLE_4X ? VGL_ALIGN(DISPLAY_WIDTH, SCE_GXM_TILE_SIZEX) * 2 : VGL_ALIGN(DISPLAY_WIDTH, SCE_GXM_TILE_SIZEX),
++			gxm_depth_stencil_surface.depthData, gxm_depth_stencil_surface.stencilData};
++		je_depth_pool[je_depth_pool_num++] = e;
++	}
+ }
+ 
+ void start_shader_patcher(void) {
+@@ -560,7 +743,8 @@ void start_shader_patcher(void) {
+ 	shader_patcher_params.fragmentUsseOffset = shader_patcher_fragment_usse_offset;
+ 
+ 	// Creating shader patcher instance
+-	sceGxmShaderPatcherCreate(&shader_patcher_params, &gxm_shader_patcher);
++	int r = sceGxmShaderPatcherCreate(&shader_patcher_params, &gxm_shader_patcher);
++	vgl_init_mark("shader patcher -> 0x%x (buffer %p, vertex usse %p, fragment usse %p)", r, gxm_shader_patcher_buffer_addr, gxm_shader_patcher_vertex_usse_addr, gxm_shader_patcher_fragment_usse_addr);
+ 	vglVertexProgramCacheReset();
+ #ifdef HAVE_PROFILING
+ 	sceClibMemset(&vgl_vcache_stats, 0, sizeof(vgl_vertex_program_cache_stats));
+@@ -577,7 +761,6 @@ static inline __attribute__((always_inline)) void scene_end(void) {
+ 
+ void scene_reset(void) {
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
+-		scene_not_flushed = GL_TRUE;
+ 		dirty_framebuffer = GL_FALSE;
+ 		dirty_query = GL_FALSE;
+ 		needs_scene_reset = GL_FALSE;
+@@ -628,6 +811,11 @@ void scene_reset(void) {
+ 				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on display.\n", __FILE__, __LINE__, get_gxm_error_literal(r));
+ 			}
+ #endif
++			if (je_display_scene_logs < 4) { // JE: the first display scenes are logged
++				je_display_scene_logs++;
++				vgl_log("%s:%d JE display scene: back %u front %u, surface %p, buffer %p, rt %p -> 0x%x\n", __FILE__, __LINE__, gxm_back_buffer_index, gxm_front_buffer_index,
++					sceGxmColorSurfaceGetData(&gxm_color_surfaces[gxm_back_buffer_index]), gxm_color_surfaces_addr[gxm_back_buffer_index], gxm_render_target, r);
++			}
+ 		} else {
+ 			// Double check that colorsurface and target texture are synced
+ 			if (sceGxmColorSurfaceGetData(&active_write_fb->colorbuffer) != active_write_fb->tex->data) {
+@@ -636,7 +824,7 @@ void scene_reset(void) {
+ 			
+ 			// If the depthbuffer is dirty, we re-gen it
+ 			if (!(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
+-				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
++				vgl_je_depth_get(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
+ 				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
+ 				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
+ 			}
+@@ -646,12 +834,9 @@ void scene_reset(void) {
+ #ifdef HAVE_SHARED_RENDERTARGETS
+ 				active_write_fb->target = (SceGxmRenderTarget *)get_free_render_target(active_write_fb->width, active_write_fb->height);
+ #else
+-				int r = setup_render_target(&active_write_fb->target, active_write_fb->width, active_write_fb->height, gxm_fbo_rt_size);
+-#ifdef LOG_ERRORS
+-				if (r) {
+-					vgl_log("%s:%d Failed to create a rendertarget of size %dx%d for framebuffer 0x%08X (%s).\n", __FILE__, __LINE__, active_write_fb->width, active_write_fb->height, active_write_fb, get_gxm_error_literal(r));
+-				}
+-#endif
++				// JE: render targets come from the pool (which logs creation failures),
++				// framebuffers of the same size share them
++				active_write_fb->target = vgl_je_rt_get(active_write_fb->width, active_write_fb->height);
+ #endif
+ 			}
+ #ifdef RECYCLE_RENDERTARGETS
+@@ -751,10 +936,13 @@ void vglSetDisplayBufferCount(int count) {
+ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	THREAD_SAFE()
+ 
++	vgl_stat_swaps++;
+ #ifndef SKIP_SPLASHSCREEN
+ 	// Ignore display swaps during splashscreen since we handle them in the splashscreen thread
+-	if (is_splashscreen_active)
++	if (is_splashscreen_active) {
++		vgl_stat_swaps_splash++;
+ 		return;
++	}
+ #endif
+ 
+ #ifdef HAVE_PROFILING
+@@ -770,9 +958,6 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 		vgl_log("%ums spent processing %u shaders pipeline draw calls.\n", shaders_draw_profiler_cnt / 1000, shaders_draw_cnt);
+ 		vgl_log("%ums spent waiting for GPU to process frames.\n", gpu_stall_cnt / 1000);
+ 		vgl_log("-----------------------------------------\n");
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-		vgl_log("Vertex layout cache stats: %u hits, %u misses.\n", vgl_vcache_stats.layout_hits, vgl_vcache_stats.layout_misses);
+-#endif
+ 		vgl_log("Vertex shaders cache stats: %u calls, %u cache hits (%u MRU, %u table), %u cache misses, %u cache evictions.\n", vgl_vcache_stats.calls_num, vgl_vcache_stats.hits, vgl_vcache_stats.mru_hits, vgl_vcache_stats.table_hits, vgl_vcache_stats.gen_calls, vgl_vcache_stats.evictions);
+ 		vgl_log("%uus spent inside vertex shaders patching (%uus MRU, %uus table, %uus cache gens).\n", vgl_vcache_stats.total_us, vgl_vcache_stats.mru_us, vgl_vcache_stats.table_us, vgl_vcache_stats.gen_us);
+ 		vgl_log("-----------------------------------------\n");
+@@ -931,7 +1116,15 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ #ifdef HAVE_PROFILING
+ 		tick = sceKernelGetProcessTimeLow();
+ #endif
+-		sceGxmDisplayQueueAddEntry(gxm_sync_objects[gxm_front_buffer_index], gxm_sync_objects[gxm_back_buffer_index], &queue_cb_data);
++		int r = sceGxmDisplayQueueAddEntry(gxm_sync_objects[gxm_front_buffer_index], gxm_sync_objects[gxm_back_buffer_index], &queue_cb_data);
++		// JE: the first swaps and every failing one are logged
++		// (display bring-up diagnostics)
++		if (je_swap_logs < 4 || r) {
++			je_swap_logs++;
++			vgl_log("%s:%d JE swap: queued buffer %u (%p) after front %u, scene open %d -> 0x%x\n", __FILE__, __LINE__,
++				gxm_back_buffer_index, queue_cb_data.addr,
++				gxm_front_buffer_index, !needs_scene_reset, r);
++		}
+ #ifdef HAVE_PROFILING
+ 		gpu_stall_cnt += sceKernelGetProcessTimeLow() - tick;
+ #endif
+@@ -976,12 +1169,9 @@ void glFinish(void) {
+ 	THREAD_SAFE()
+ 
+ 	// Waiting for GPU to finish drawing jobs
+-	if (scene_not_flushed) {
+-		dirty_framebuffer = GL_TRUE;
+-		scene_reset();
+-		sceGxmFinish(gxm_context);
+-		scene_not_flushed = GL_FALSE;
+-	}
++	dirty_framebuffer = GL_TRUE;
++	scene_reset();
++	sceGxmFinish(gxm_context);
+ }
+ 
+ void glReleaseShaderCompiler(void) {
+@@ -995,12 +1185,9 @@ void glReleaseShaderCompiler(void) {
+ 
+ void glFlush(void) {
+ 	THREAD_SAFE()
+-	
+-	if (scene_not_flushed) {
+-		dirty_framebuffer = GL_TRUE;
+-		scene_reset();
+-		scene_not_flushed = GL_FALSE;
+-	}
++
++	dirty_framebuffer = GL_TRUE;
++	scene_reset();
+ }
+ 
+ void vglSetDisplayCallback(void (*cb)(void *framebuf)) {
+@@ -1024,3 +1211,17 @@ void vglSetupRenderTargetScenesNum(uint8_t size_main, uint8_t size_fbos) {
+ 	gxm_display_rt_size = size_main;
+ 	gxm_fbo_rt_size = size_fbos;
+ }
++
++/* Jade Empire port: the names the loader uses for the display and pool
++ * statistics (loader/vitagl_je.h, vitaGL.h). Aliases of the counters above.
++ * UNSURE: the names of the pool functions (vgl_je_rt_get, vgl_je_rt_release,
++ * vgl_je_depth_get, vgl_je_depth_release) are mine, the eboot keeps none; the
++ * vgl_stat_* names come from the original development log. */
++extern uint32_t vgl_je_flips __attribute__((alias("vgl_stat_flips")));
++extern uint32_t vgl_je_rt_reused __attribute__((alias("vgl_stat_rt_reuses")));
++extern uint32_t vgl_je_rt_new __attribute__((alias("vgl_stat_rt_creates")));
++extern uint32_t vgl_je_gc_overflows __attribute__((alias("vgl_stat_gc_overflows")));
++extern uint32_t vgl_je_depth_reused __attribute__((alias("vgl_stat_depth_reuses")));
++extern uint32_t vgl_je_depth_new __attribute__((alias("vgl_stat_depth_allocs")));
++extern uint32_t vgl_je_swaps __attribute__((alias("vgl_stat_swaps")));
++extern uint32_t vgl_je_splash_dropped __attribute__((alias("vgl_stat_swaps_splash")));
+diff --git a/source/misc.c b/source/misc.c
+index 238f052..482f126 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -196,6 +196,12 @@ void update_polygon_offset() {
+ static enum {
+ 	GL_CW_BACK = GL_CW + GL_BACK,
+ 	GL_CCW_BACK = GL_CCW + GL_BACK,
++	/* Jade Empire port: culling of front faces. GL_CCW + GL_FRONT has the value
++	 * of GL_CW_BACK and culls the same faces; GL_CW + GL_FRONT culls the faces of
++	 * GL_CCW_BACK (stock vitaGL drew nothing at all for it).
++	 * UNSURE: the eboot gives the case mapping and that 8 lines were added here
++	 * and in change_cull_mode, not the original wording of this comment. */
++	GL_CW_FRONT = GL_CW + GL_FRONT,
+ #ifndef HAVE_UNFLIPPED_FBOS
+ 	GL_CCW_BACK_DISPLAY = GL_CCW + GL_BACK + 1,
+ #endif
+@@ -210,6 +216,7 @@ void change_cull_mode() {
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CCW);
+ 			break;
++		case GL_CW_FRONT:
+ 		case GL_CCW_BACK:
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CW);
+@@ -225,6 +232,7 @@ void change_cull_mode() {
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CW);
+ 			break;
++		case GL_CW_FRONT:
+ 		case GL_CCW_BACK:
+ 			no_polygons_mode = GL_FALSE;
+ 			sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_CCW);
+diff --git a/source/shared.h b/source/shared.h
+index 167e4f2..73a6f09 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -203,6 +203,7 @@ typedef struct texture {
+ 	uint8_t mip_count;
+ 	uint8_t ref_counter;
+ 	uint8_t faces_counter;
++	uint8_t je_mip_cap; // JE port: levels a compressed chain has room for (gpu_alloc_compressed_texture)
+ 	GLboolean use_mips;
+ 	GLboolean dirty;
+ 	GLboolean overridden;
+@@ -486,12 +487,10 @@ static inline __attribute__((always_inline)) void patch_fragment_program(SceGxmS
+ 
+ #define rebuild_frag_shader(x, y, z, w) patch_fragment_program(x, w, msaa_mode, &blend_info.info, z, y) // Creates a new patched fragment program with proper blend settings
+ 
+-#ifdef HAVE_SOFTFP_ABI
+-extern __attribute__((naked)) void sceGxmSetViewport_sfp(SceGxmContext *context, float xOffset, float xScale, float yOffset, float yScale, float zOffset, float zScale);
+-#define vglSetViewport sceGxmSetViewport_sfp
+-#else
++// JE: always the SDK's sceGxmSetViewport. With the softfp vitasdk, the stub
++// library's sceGxmSetViewport is itself a softfp wrapper around the system
++// function, so vitaGL's own sceGxmSetViewport_sfp converted the floats twice.
+ #define vglSetViewport sceGxmSetViewport
+-#endif
+ 
+ // Struct used for immediate mode vertices
+ typedef struct {
+@@ -673,14 +672,62 @@ typedef struct {
+ 	GLboolean scratch;
+ #endif
+ 	GLboolean mapped;
++	int32_t written_hw; // Jade Empire port: end of the highest range written since the storage was (re)allocated
++	uint32_t je_gen; // Jade Empire port: version of the data (vgl_je_buf_touch)
+ } vbo;
+ 
++/* Jade Empire port: buffer update statistics, read by the loader */
++extern uint32_t vgl_stat_subdata_inplace, vgl_stat_subdata_append, vgl_stat_subdata_orphan, vgl_stat_bufferdata;
++extern uint64_t vgl_stat_orphan_bytes, vgl_stat_bufferdata_bytes, vgl_stat_subdata_bytes;
++extern uint32_t vgl_stat_alloc_fail;
++
++/* Jade Empire port: the loader uploads compressed textures one level at a
++ * time; set to the texture's level count around such an upload, the first
++ * level reserves room for the whole chain and every level is swizzled by the
++ * CPU (no transfer still in flight when the next level arrives) */
++extern int32_t vgl_je_reserve_levels;
++
++/* Jade Empire port: which part of a draw call the game thread is in, read by
++ * the loader's sampling profiler (0 outside the draw functions) */
++extern volatile uint8_t vgl_je_stage;
++enum {
++	VGL_JE_ST_NONE,
++	VGL_JE_ST_ENTRY,     // draw call entry: primitive and index checks
++	VGL_JE_ST_FRAGPROG,  // fragment program (and blend rebuilds)
++	VGL_JE_ST_TEXTURES,  // texture units
++	VGL_JE_ST_VERTDATA,  // vertex attributes: their setup
++	VGL_JE_ST_VERTPROG,  // vertex program patching
++	VGL_JE_ST_UNIFORMS,  // uniform buffers
++	VGL_JE_ST_STREAMS,   // vertex streams
++	VGL_JE_ST_INDICES,   // index buffer copies and conversions
++	VGL_JE_ST_GXMDRAW,   // sceGxmDraw
++	VGL_JE_ST_IDXSCAN,   // finding the highest index (client vertex arrays)
++	VGL_JE_ST_VCOPY,     // copying client vertex arrays
++};
++
++/* Jade Empire port: buffer object versions, bumped by every write to a
++ * buffer's data (and at creation), so the highest index of a range of an
++ * index buffer can be remembered (custom_shaders.c vgl_je_top_index) */
++extern uint32_t vgl_je_buf_gen;
++#define vgl_je_buf_touch(b) ((b)->je_gen = ++vgl_je_buf_gen)
++/* Jade Empire port: draw statistics, read by the loader: highest index
++ * lookups served from the cache, scanned (index buffer, client indices),
++ * indices scanned, cache checks made and wrong; client vertex bytes copied
++ * and bytes shared with another attribute's copy instead */
++extern uint32_t vgl_je_stat_idx_hits, vgl_je_stat_idx_misses, vgl_je_stat_idx_client, vgl_je_stat_idx_checks,
++	vgl_je_stat_idx_wrong;
++extern uint64_t vgl_je_stat_idx_scanned, vgl_je_stat_copy_bytes, vgl_je_stat_shared_bytes;
++#define vgl_je_mark(st) (vgl_je_stage = (st))
++
++/* Jade Empire port: framebuffer render targets and depth-stencil buffers are pooled by size (gxm.c) */
++SceGxmRenderTarget *vgl_je_rt_get(int w, int h);
++void vgl_je_rt_release(SceGxmRenderTarget *rt);
++void vgl_je_depth_get(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil);
++void vgl_je_depth_release(SceGxmDepthStencilSurface *surface);
++
+ // VAO struct
+ typedef struct {
+ 	uint32_t index_array_unit;
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint32_t vertex_layout_version;
+-#endif
+ 	uint8_t vertex_attrib_size[VERTEX_ATTRIBS_NUM];
+ 	uint32_t vertex_attrib_offsets[VERTEX_ATTRIBS_NUM];
+ 	uint32_t vertex_attrib_vbo[VERTEX_ATTRIBS_NUM];
+@@ -694,10 +741,6 @@ typedef struct {
+ 	float *vertex_attrib_pool_limit;
+ } vao;
+ 
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-extern uint32_t vertex_layout_cur_ver;
+-#endif
+-
+ // 3D vertex for position + 4D vertex for RGBA color struct
+ typedef struct {
+ 	vector3f position;
+@@ -1359,19 +1402,19 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 		// Detaching attached texture if passed texture ID is 0
+ 		if (tex_id == 0) {
+ 			if (fb->target) {
+-				mark_rt_as_dirty(fb->target);
++				vgl_je_rt_release(fb->target);
+ 				fb->target = NULL;
+ 			}
+ 			fb->tex = NULL;
+ 			return;
+ 		} else if (old_w != fb->width || old_h != fb->height) {
+ 			if (fb->target) {
+-				mark_rt_as_dirty(fb->target);
++				vgl_je_rt_release(fb->target);
+ 				fb->target = NULL;
+ 			}
+ 			if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+-				mark_as_dirty(fb->depthbuffer_ptr->depthData);
++				vgl_je_depth_release(fb->depthbuffer_ptr);
+ #endif
+ 				fb->depthbuffer_ptr = NULL;
+ 				fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
+diff --git a/source/textures.c b/source/textures.c
+index 7b5d704..576f274 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -1827,12 +1827,12 @@ void glDeleteTextures(GLsizei n, const GLuint *gl_textures) {
+ 						if (fb) {
+ 							gpu_free_texture(&texture_slots[i]);
+ 							if (fb->depthbuffer_ptr) {
+-								mark_as_dirty(fb->depthbuffer_ptr->depthData);
++								vgl_je_depth_release(fb->depthbuffer_ptr);
+ 								fb->depthbuffer_ptr = NULL;
+ 								fb->depthbuffer_state = DEPTHBUFFER_MISSING;
+ 							}
+ 							if (fb->target) {
+-								mark_rt_as_dirty(fb->target);
++								vgl_je_rt_release(fb->target);
+ 								fb->target = NULL;
+ 							}
+ 							fb->tex = NULL;
+diff --git a/source/utils/debug_utils.h b/source/utils/debug_utils.h
+index d289d2c..f9bace1 100644
+--- a/source/utils/debug_utils.h
++++ b/source/utils/debug_utils.h
+@@ -30,8 +30,15 @@ extern "C" {
+ 
+ // Debugging tool
+ char *get_gxm_error_literal(uint32_t code);
++// JE: "[stage] ..." marks of vglInit and init_gxm in the loader's log (defined by the loader)
++void je_vgl_stage(const char *fmt, ...);
++#define vgl_init_mark je_vgl_stage
++// JE: threads are created through the loader's watchdog (defined by the loader)
++SceUID wd_create_thread(const char *name, SceKernelThreadEntry entry, int prio, int stack, SceUInt attr, int affinity, const SceKernelThreadOptParam *opt);
+ #ifdef LOG_ERRORS
+-#define vgl_log sceClibPrintf
++// JE: log lines go to the loader's log (je_vgl_log is defined by the loader)
++void je_vgl_log(const char *fmt, ...);
++#define vgl_log je_vgl_log
+ #else
+ #define vgl_log(...)
+ #endif
+diff --git a/source/utils/glsl_utils.c b/source/utils/glsl_utils.c
+index c39ebb1..1a13490 100644
+--- a/source/utils/glsl_utils.c
++++ b/source/utils/glsl_utils.c
+@@ -1280,6 +1280,27 @@ LOOP_START:
+ 	return GL_TRUE;
+ }
+ 
++/* Jade Empire port: builtins are looked up as whole identifiers, so that a name
++ * that only contains one (gl_Color in gl_ColorScale) adds no varying for it.
++ * glsl_translator_process uses it for the gl_* builtins it declares.
++ * UNSURE: names and comment are mine; the eboot has this function (0x81141248,
++ * first in glsl_utils.o) and 21 lines added before the semantic binding log;
++ * the code is rebuilt from the binary. */
++static inline __attribute__((always_inline)) GLboolean glsl_is_ident_char(char c) {
++	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
++}
++
++static GLboolean glsl_has_identifier(const char *src, const char *name) {
++	size_t len = strlen(name);
++	for (const char *p = strstr(src, name); p; p = strstr(p + 1, name)) {
++		GLboolean ident_before = p == src ? GL_FALSE : glsl_is_ident_char(p[-1]);
++		GLboolean ident_after = glsl_is_ident_char(p[len]);
++		if (!ident_before && !ident_after)
++			return GL_TRUE;
++	}
++	return GL_FALSE;
++}
++
+ void glsl_translator_process(shader *s) {
+ #ifdef HAVE_FIXED_ATTRIBUTES
+ 	glsl_attributes_num = 0;
+@@ -1350,16 +1371,16 @@ void glsl_translator_process(shader *s) {
+ 	}	
+ 	
+ 	if (s->type == GL_VERTEX_SHADER) {
+-		hasPointSize = strstr(out, "gl_PointSize") ? GL_TRUE : GL_FALSE;
+-		hasInstanceID = strstr(out, "gl_InstanceID") ? GL_TRUE : GL_FALSE;
+-		hasVertexID = strstr(out, "gl_VertexID") ? GL_TRUE : GL_FALSE;
+-		hasFrontColor = strstr(out, "gl_FrontColor") ? GL_TRUE : GL_FALSE;
++		hasPointSize = glsl_has_identifier(out, "gl_PointSize");
++		hasInstanceID = glsl_has_identifier(out, "gl_InstanceID");
++		hasVertexID = glsl_has_identifier(out, "gl_VertexID");
++		hasFrontColor = glsl_has_identifier(out, "gl_FrontColor");
+ 	} else {
+-		hasPointCoord = strstr(out, "gl_PointCoord") ? GL_TRUE : GL_FALSE;
+-		hasFrontFacing = strstr(out, "gl_FrontFacing") ? GL_TRUE : GL_FALSE;
+-		hasFragCoord = strstr(out, "gl_FragCoord") ? GL_TRUE : GL_FALSE;
+-		hasFragDepth = strstr(out, "gl_FragDepth") ? GL_TRUE : GL_FALSE;
+-		hasColor = strstr(out, "gl_Color") ? GL_TRUE : GL_FALSE;
++		hasPointCoord = glsl_has_identifier(out, "gl_PointCoord");
++		hasFrontFacing = glsl_has_identifier(out, "gl_FrontFacing");
++		hasFragCoord = glsl_has_identifier(out, "gl_FragCoord");
++		hasFragDepth = glsl_has_identifier(out, "gl_FragDepth");
++		hasColor = glsl_has_identifier(out, "gl_Color");
+ 	}
+ 
+ #ifdef HAVE_FFP_SHADER_SUPPORT
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 4464db5..c730560 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -660,9 +660,21 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 	}
+ }
+ 
++int32_t vgl_je_reserve_levels = 0; // Jade Empire port: levels to reserve room for (shared.h), set by the loader
++extern int vgl_je_tex_levels __attribute__((alias("vgl_je_reserve_levels"))); // the loader's name for it (vitagl_je.h)
+ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {
++	const int32_t reserve = vgl_je_reserve_levels;
++
++	// Jade Empire port: a chain reserved with the same size and format is reused
++	GLboolean reuse = GL_FALSE;
++	if (reserve > 0 && tex->status == TEX_VALID && !mip_level && tex->data && tex->je_mip_cap >= reserve && vglGetTexFormat(&tex->gxm_tex) == format) {
++		uint32_t cur_w, cur_h;
++		vglGetTexSizes(&tex->gxm_tex, &cur_w, &cur_h);
++		reuse = cur_w == w && cur_h == h;
++	}
++
+ 	// If there's already a texture in passed texture object we first dealloc it
+-	if (tex->status == TEX_VALID && !mip_level)
++	if (tex->status == TEX_VALID && !mip_level && !reuse)
+ 		gpu_free_texture_data(tex);
+ 
+ 	// Calculating swizzled compressed texture size on memory
+@@ -697,7 +709,11 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 
+ 		if (mip_count >= mip_level)
+ 			texture_data = tex->data;
+-		else {
++		else if (mip_level < tex->je_mip_cap) {
++			// Jade Empire port: the chain already has room for this level
++			texture_data = tex->data;
++			mip_count = mip_level;
++		} else {
+ 			texture_data = vgl_realloc(tex->data, tex_size);
+ 			if (!texture_data) {
+ 				// Reallocation in the same mspace failed, try manually.
+@@ -709,12 +725,28 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 
+ 			// Set new mip count.
+ 			mip_count = mip_level;
++			tex->je_mip_cap = mip_level + 1;
+ 		}
+ 	} else {
+ 		mip_count = mip_level;
+ 		tex_width = w;
+ 		tex_height = h;
+-		texture_data = gpu_alloc_mapped_for_gpu(tex_size);
++		if (reuse) {
++			// Jade Empire port: same size and format, the reserved chain is reused as it is
++			texture_data = tex->data;
++			mip_count = tex->mip_count - 1;
++		} else if (reserve > 1) {
++			// Jade Empire port: room for the whole chain, the other levels follow one at a time
++			const int chain_size = gpu_get_compressed_mipchain_size(reserve - 1, aligned_max_width, aligned_max_height, format);
++			texture_data = gpu_alloc_mapped_for_gpu(chain_size);
++			if (texture_data) {
++				vgl_memset((uint8_t *)texture_data + tex_size, 0, chain_size - tex_size);
++				tex->je_mip_cap = reserve;
++			}
++		} else {
++			texture_data = gpu_alloc_mapped_for_gpu(tex_size);
++			tex->je_mip_cap = 1;
++		}
+ 	}
+ 
+ 	// Initializing texture data buffer
+@@ -737,7 +769,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (!reserve && aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -770,7 +802,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 					}
+ 					break;
+ 				default:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (!reserve && aligned_width == w && aligned_height == h && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+diff --git a/source/utils/gpu_utils.h b/source/utils/gpu_utils.h
+index 8abf57b..5020240 100644
+--- a/source/utils/gpu_utils.h
++++ b/source/utils/gpu_utils.h
+@@ -200,6 +200,7 @@ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture
+ 		}
+ 		tex->palette_data = NULL;
+ 	}
++	tex->je_mip_cap = 0;
+ }
+ 
+ // Dealloc a texture
+diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
+index 61803f3..1f43138 100644
+--- a/source/utils/gxm_utils.c
++++ b/source/utils/gxm_utils.c
+@@ -28,7 +28,10 @@
+ #define XXH_memset sceClibMemset
+ #include "xxhash_utils.h"
+ 
+-#define UNIFORM_CIRCULAR_POOL_SIZE (2 * 1024 * 1024)
++/* Jade Empire port: the uniform pool is 8 MB (stock: 2 MB).
++ * UNSURE: the eboot gives the size and that 3 lines were added before
++ * vglReserveUniformCircularPoolBuffer's log line, not this comment. */
++#define UNIFORM_CIRCULAR_POOL_SIZE (8 * 1024 * 1024)
+ 
+ void *vgl_def_frag_buf = NULL;
+ void *vgl_def_vert_buf = NULL;
+diff --git a/source/utils/gxm_utils.h b/source/utils/gxm_utils.h
+index ce3d530..26db84d 100644
+--- a/source/utils/gxm_utils.h
++++ b/source/utils/gxm_utils.h
+@@ -39,10 +39,6 @@ typedef struct {
+ 	uint32_t table_hits;
+ 	uint32_t gen_calls;
+ 	uint32_t evictions;
+-#if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+-	uint32_t layout_hits;
+-	uint32_t layout_misses;
+-#endif
+ 	uint32_t total_us;
+ 	uint32_t mru_us;
+ 	uint32_t table_us;
+diff --git a/source/utils/mem_utils.c b/source/utils/mem_utils.c
+index 4b791b7..84742aa 100644
+--- a/source/utils/mem_utils.c
++++ b/source/utils/mem_utils.c
+@@ -489,6 +489,7 @@ void vgl_mem_init(size_t size_ram, size_t size_cdram, size_t size_phycont, size_
+ 		if (mempool_size[i]) {
+ 			mempool_addr[i] = NULL;
+ 			sceKernelGetMemBlockBase(mempool_id[i], &mempool_addr[i]);
++			vgl_init_mark("mem: pool %d, %u KB, block 0x%x at %p", i, mempool_size[i] >> 10, mempool_id[i], mempool_addr[i]);
+ 
+ 			if (mempool_addr[i]) {
+ 				mempool_end[i] = (void *)((uintptr_t)mempool_addr[i] + mempool_size[i]);
+@@ -532,7 +533,8 @@ void vgl_mem_init(size_t size_ram, size_t size_cdram, size_t size_phycont, size_
+ 	SceKernelMemBlockInfo info;
+ 	info.size = sizeof(SceKernelMemBlockInfo);
+ 	sceKernelGetMemBlockInfoByAddr(dummy, &info);
+-	sceGxmMapMemory(info.mappedBase, info.mappedSize, SCE_GXM_MEMORY_ATTRIB_RW);
++	int map_res = sceGxmMapMemory(info.mappedBase, info.mappedSize, SCE_GXM_MEMORY_ATTRIB_RW);
++	vgl_init_mark("mem: newlib heap %p, %u KB, GPU map -> 0x%x", info.mappedBase, info.mappedSize >> 10, map_res);
+ 
+ 	mempool_size[VGL_MEM_EXTERNAL] = info.mappedSize;
+ 	mempool_addr[VGL_MEM_EXTERNAL] = info.mappedBase;
+diff --git a/source/utils/mem_utils.h b/source/utils/mem_utils.h
+index 80f3f86..ca95bf5 100644
+--- a/source/utils/mem_utils.h
++++ b/source/utils/mem_utils.h
+@@ -58,7 +58,15 @@ extern int frame_rt_purge_idx; // Index for currently populatable purge list ren
+ 	} \
+ 	frame_purge_list[frame_purge_idx][frame_elem_purge_idx++] = x
+ #else
+-#define mark_as_dirty(x) frame_purge_list[frame_purge_idx][frame_elem_purge_idx++] = x
++// JE: when the purge list is full the pointer is dropped and counted instead of written past the list
++extern uint32_t vgl_stat_gc_overflows;
++#define mark_as_dirty(x) \
++	do { \
++		if (frame_elem_purge_idx < FRAME_PURGE_LIST_SIZE) \
++			frame_purge_list[frame_purge_idx][frame_elem_purge_idx++] = x; \
++		else \
++			vgl_stat_gc_overflows++; \
++	} while (0)
+ #endif
+ #ifdef HAVE_SHARED_RENDERTARGETS
+ typedef struct {
+@@ -90,7 +98,14 @@ void __mark_rt_as_dirty(render_target *rt);
+ 	} \
+ 	frame_rt_purge_list[frame_purge_idx][frame_rt_purge_idx++] = x
+ #else
+-#define mark_rt_as_dirty(x) frame_rt_purge_list[frame_purge_idx][frame_rt_purge_idx++] = x
++// JE: same overflow guard as mark_as_dirty
++#define mark_rt_as_dirty(x) \
++	do { \
++		if (frame_rt_purge_idx < FRAME_PURGE_RENDERTARGETS_LIST_SIZE) \
++			frame_rt_purge_list[frame_purge_idx][frame_rt_purge_idx++] = x; \
++		else \
++			vgl_stat_gc_overflows++; \
++	} while (0)
+ #endif
+ #endif
+ 
+diff --git a/source/vgl.c b/source/vgl.c
+index 014e790..4b6b186 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -38,21 +38,10 @@ size_t max_vcache_size = 0;
+ size_t max_fcache_size = 0;
+ #endif
+ 
+-#ifdef HAVE_SOFTFP_ABI
+-__attribute__((naked)) void sceGxmSetViewport_sfp(SceGxmContext *context, float xOffset, float xScale, float yOffset, float yScale, float zOffset, float zScale) {
+-	asm volatile(
+-		"vmov s0, r1\n"
+-		"vmov s1, r2\n"
+-		"vmov s2, r3\n"
+-		"ldr r1, [sp]\n"
+-		"ldr r2, [sp, #4]\n"
+-		"ldr r3, [sp, #8]\n"
+-		"vmov s3, r1\n"
+-		"vmov s4, r2\n"
+-		"vmov s5, r3\n"
+-		"b sceGxmSetViewport\n");
+-}
+-#endif
++// JE: no sceGxmSetViewport_sfp here. The softfp vitasdk's SceGxm stub library
++// already wraps sceGxmSetViewport (its wrapper moves the softfp arguments into
++// s0..s5), so a second conversion here scrambled the viewport and nothing drawn
++// was visible (see vglSetViewport in shared.h).
+ 
+ // Precompiled clear shaders
+ #include "shaders/precompiled_clear_f.h"
+@@ -190,6 +179,8 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	sprintf(vgl_file_cache_path, "ux0:data/vgl_cache/%s", titleid);
+ 	sceIoMkdir(vgl_file_cache_path, 0777);
+ #endif
++	// JE port: every step of the initialization is marked in the loader's log ([stage] lines)
++	vgl_init_mark("vglInit: shader cache folders");
+ 	sceIoMkdir("ux0:data/shader_cache", 0777);
+ 	char fname[256];
+ 	sprintf(fname, "ux0:data/shader_cache/v%d", FFP_SHADER_CACHE_MAGIC);
+@@ -206,23 +197,11 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	sceIoMkdir(vgl_shader_cache_path, 0777);
+ 	sprintf(fname, "%s/v", vgl_shader_cache_path);
+ 	sceIoMkdir(fname, 0777);
+-	char dirname[256];
+-	sprintf(dirname, "%s/00", fname);
+-	GLboolean skip_creation = sceIoMkdir(dirname, 0777) != 0;
+-	if (!skip_creation) {
+-		for (int i = 1; i <= 0xFF; i++) {
+-			sprintf(dirname, "%s/%02X", fname, i);
+-			sceIoMkdir(dirname, 0777);
+-		}
+-	}
+ 	sprintf(fname, "%s/f", vgl_shader_cache_path);
+ 	sceIoMkdir(fname, 0777);
+-	if (!skip_creation) {
+-		for (int i = 0; i <= 0xFF; i++) {
+-			sprintf(dirname, "%s/%02X", fname, i);
+-			sceIoMkdir(dirname, 0777);
+-		}
+-	}
++	// JE port: the 512 bucket folders are made on demand by compile_shader instead
++	// of here, where making them all took seconds on every boot
++	vgl_init_mark("vglInit: shader cache at %s (bucket folders made on demand)", vgl_shader_cache_path);
+ #endif
+ 	// Check if framebuffer size is valid
+ 	GLboolean res_fallback = GL_FALSE;
+@@ -259,24 +238,32 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	gl_viewport.h = DISPLAY_HEIGHT;
+ 
+ 	// Initializing sceGxm
++	vgl_init_mark("vglInit: init_gxm");
+ 	init_gxm();
+ 
+ 	// Initializing memory heaps for CDRAM and RAM memory (both standard and physically contiguous)
++	vgl_init_mark("vglInit: memory pools (ram %u KB, cdram %u KB, phycont %u KB, cdlg %u KB)",
++		(uint32_t)ram_pool_size >> 10, (uint32_t)cdram_pool_size >> 10,
++		(uint32_t)phycont_pool_size >> 10, (uint32_t)cdlg_pool_size >> 10);
+ 	vgl_mem_init(ram_pool_size, cdram_pool_size, phycont_pool_size, cdlg_pool_size);
+ 
+ 	// Initializing sceGxm context
++	vgl_init_mark("vglInit: main GXM context");
+ 	init_gxm_context(&gxm_context, VGL_CONTEXT_MAIN);
+ 
+ 	// Creating render target for the display
++	vgl_init_mark("vglInit: display render target");
+ 	create_display_render_target();
+ 
+ 	// Creating color surfaces for the display
++	vgl_init_mark("vglInit: display surfaces (%d buffers)", gxm_display_buffer_count);
+ 	init_display_color_surfaces(GL_FALSE);
+ 
+ 	// Creating depth and stencil surfaces for the display
+ 	init_display_depth_stencil_surfaces();
+ 
+ 	// Starting a sceGxmShaderPatcher instance
++	vgl_init_mark("vglInit: shader patcher");
+ 	start_shader_patcher();
+ 
+ 	// Setting up default blending state
+@@ -340,6 +327,7 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	sceGxmShaderPatcherCreateMaskUpdateFragmentProgram(gxm_shader_patcher, &scissor_test_fragment_program);
+ 
+ 	scissor_test_vertices = gpu_alloc_mapped_for_cpu(1 * sizeof(vector4f));
++	vgl_init_mark("vglInit: default state");
+ 
+ 	// Init texture units
+ 	for (int i = 0; i < COMBINED_TEXTURE_IMAGE_UNITS_NUM; i++) {
+@@ -497,6 +485,7 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	}
+ 
+ 	vgl_inited = GL_TRUE;
++	vgl_init_mark("vglInit: done");
+ 	return res_fallback;
+ }
+ 
+@@ -509,11 +498,14 @@ GLboolean vglInitWithCustomThreshold(int pool_size, int width, int height, int r
+ 		SceAppMgrBudgetInfo info;
+ 		info.size = sizeof(SceAppMgrBudgetInfo);
+ 		sceAppMgrGetBudgetInfo(&info);
++		vgl_init_mark("vglInit: SYSTEM APP MODE, budget free_user_rw %u KB", info.free_user_rw >> 10);
+ 		return vglInitWithCustomSizes(pool_size, width, height, info.free_user_rw > ram_threshold ? info.free_user_rw - ram_threshold : info.free_user_rw, 0, 0, 0, msaa);
+ 	} else {
+ 		SceKernelFreeMemorySizeInfo info;
+ 		info.size = sizeof(SceKernelFreeMemorySizeInfo);
+ 		sceKernelGetFreeMemorySize(&info);
++		vgl_init_mark("vglInit: free memory user %u KB, cdram %u KB, phycont %u KB; ram threshold %u KB",
++			(uint32_t)info.size_user >> 10, (uint32_t)info.size_cdram >> 10, (uint32_t)info.size_phycont >> 10, (uint32_t)ram_threshold >> 10);
+ 		return vglInitWithCustomSizes(pool_size, width, height,
+ 			info.size_user > ram_threshold ? info.size_user - ram_threshold : 0,
+ 			info.size_cdram > cdram_threshold ? info.size_cdram - cdram_threshold : 0,
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index eeec610..6895d5e 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1320,6 +1320,72 @@ void vglUseExtraMem(GLboolean usage);
+ // Simplified function to enable or disable V-Sync. For more fine granularity on the swap interval use eglSwapInterval.
+ void vglWaitVblankStart(GLboolean enable);
+ 
++/*
++ * Jade Empire port (vitaGL-je) additions. The loader declares the same in its
++ * vitagl_je.h, which includes this header; the block is skipped there.
++ */
++#ifndef JE_VITAGL_JE_H
++// What a GL call is doing inside vitaGL (VGL_JE_ST_* in shared.h); 0 outside of it.
++extern volatile uint8_t vgl_je_stage;
++// Size of what draws go to: the bound framebuffer's, or the display's.
++void vglJeWriteTargetSize(int *w, int *h);
++// The compiled GXM programs of a linked program (NULL when there is none).
++void vglJeProgramGxp(GLuint prog, const SceGxmProgram **vp, const SceGxmProgram **fp);
++// The default uniform buffers of a linked program (NULL when there is none).
++void vglJeProgramUniformBuffers(GLuint prog, void **vbuf, void **fbuf);
++// Texture unit of a sampler parameter of a linked program (-1 when there is none).
++int vglJeProgramSamplerUnit(GLuint prog, const SceGxmProgramParameter *param);
++// Program parameter of a uniform location (NULL for -1 and 0).
++const SceGxmProgramParameter *vglJeUniformParam(GLint location);
++// Storage, size, format, filters and wrap modes of a texture; 0 when it has no storage.
++int vglJeTextureState(GLuint tex, void **data, uint32_t *w, uint32_t *h, uint32_t *fmt, GLenum *min_filter, GLenum *mag_filter, GLenum *wrap_s, GLenum *wrap_t, GLboolean *mipmaps);
++// Size and GXM format of a texture; returns the levels its storage has room for
++// (je_mip_cap: set by compressed uploads only, 0 for other textures or no storage).
++int vglJeTextureInfo(GLuint tex, uint32_t *w, uint32_t *h, uint32_t *fmt);
++// Storage of a buffer object; 0 when it has none.
++int vglJeBufferStorage(GLuint buffer, void **ptr, int32_t *size);
++// Levels the next compressed level 0 upload reserves room for (0: stock behaviour).
++extern int vgl_je_reserve_levels;
++extern int vgl_je_tex_levels; // the same variable
++// Buffer object statistics.
++extern uint32_t vgl_je_bufdata_calls, vgl_je_buf_alloc_fails, vgl_je_bufsub_appended, vgl_je_bufsub_copied, vgl_je_bufsub_in_place;
++extern uint64_t vgl_je_bufdata_bytes, vgl_je_bufsub_bytes, vgl_je_bufsub_copied_bytes;
++// Client vertex array statistics.
++extern uint64_t vgl_je_cva_borrowed_bytes, vgl_je_cva_copied_bytes, vgl_je_cva_scanned_indices;
++/* JE port: client vertex bytes copied below the lowest index a draw used, and copied from the same
++ * address and size as in the frame before / earlier in the same frame (statistics) */
++extern uint64_t vgl_je_cva_below_low_bytes, vgl_je_cva_repeat_bytes, vgl_je_cva_samefr_bytes;
++/* JE port: indexed draws copy client vertex data from the lowest index used (default on) */
++extern GLboolean vgl_je_range_copy;
++/* JE port: client vertex data kept on the GPU across draws and frames (default on); bytes served
++ * from it, bytes put into it, copies it had no room for */
++extern GLboolean vgl_je_vcache_on;
++extern uint64_t vgl_je_cva_vc_hit_bytes, vgl_je_cva_vc_new_bytes, vgl_je_cva_vc_full;
++extern uint32_t vgl_je_cva_scanned_client, vgl_je_cva_max_remembered, vgl_je_cva_checks, vgl_je_cva_wrong, vgl_je_cva_scanned_buffer;
++// Display and pool statistics.
++extern uint32_t vgl_je_flips, vgl_je_flip_fails, vgl_je_flip_last_error;
++extern void *vgl_je_last_flip;
++extern uint32_t vgl_je_rt_reused, vgl_je_rt_new, vgl_je_gc_overflows, vgl_je_depth_reused, vgl_je_depth_new;
++extern uint32_t vgl_je_swaps, vgl_je_splash_dropped;
++/* JE port: shader warm up. Asked for every shader cache file vitaGL looks up: a file the loader
++ * holds in memory (valid until its next call), or NULL to read it from the card. */
++extern void *(*vgl_je_shader_cache_get)(const char *fname, uint32_t *size);
++// JE port (v0.1.33): a GL buffer in GPU memory filled with `size` bytes of `data`
++// (GL_STATIC_DRAW, nothing bound); its name and *gpu_data, or 0 when out of memory.
++GLuint vgl_je_static_buffer(const void *data, uint32_t size, void **gpu_data);
++// JE port (v0.1.35, the loader's GL thread): the index range [low, top] of the
++// next indexed draw with client vertex data, instead of a scan (on = GL_FALSE
++// clears it); statistics: hints used, checked against a scan, found wrong.
++void vgl_je_draw_hint(GLboolean on, uint32_t low, uint32_t top);
++extern uint32_t vgl_je_stat_hint_used, vgl_je_stat_hint_checks, vgl_je_stat_hint_wrong;
++// Sets a vertex attribute's client address (or buffer offset) alone; returns the old one.
++uint32_t vgl_je_attrib_offset_swap(GLuint index, uint32_t offset);
++// The vertex attributes a linked program reads (bit i for attribute i); 0 when not linked.
++uint32_t vgl_je_program_attr_mask(GLuint prog);
++// The size the last glVertexAttrib* gave an attribute (its size while its array is off).
++GLint vgl_je_attrib_cur_size(GLuint index);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
