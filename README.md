@@ -12,8 +12,8 @@ lower performance.
 
 ## Install
 
-1. Install the `kubridge` kernel plugin and place `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`.
-2. Install the VPK with VitaShell.
+1. Install the [kubridge](https://github.com/bythos14/kubridge/releases) kernel plugin and place `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`.
+2. Download the latest [Jade Empire VPK](https://github.com/Arterious/jade-empire-vita/releases) and install it using VitaShell.
 3. Copy the 32-bit Android APK and both expansion files to `ux0:data/jadeempire/`. If you need help finding the version I tested, try Googling “Jade Empire Special Edition Android APK with OBB”. Make sure you have three separate files:
 
    - `Jade-Empire-v1-0-0-143255.apk`
