@@ -1,4 +1,4 @@
-# Jade Empire for PS Vita
+u# Jade Empire for PS Vita
 
 This is my PS Vita port of *Jade Empire: Special Edition*. It runs the 32-bit Android release using a homebrew loader. I’ve confirmed that v0.1.49 reaches the title screen from a fresh install on my Vita using the three files listed below.
 
@@ -26,7 +26,7 @@ If you’re upgrading, install the new VPK over the previous version. Settings a
 
 ## Known issue
 
-I lost audio once during the boss fight in the Spirit Cave on v0.1.44. The game kept running and the sound came back on its own after a few minutes.
+I lost audio once during the boss fight in the Spirit Cave. The game kept running and the sound came back on its own after a few minutes I'm investigating.
 
 If you run into this or another issue, please tell me which loader version you were using and what was happening in the game. Attach `ux0:data/jadeempire/log.txt` from that session so I can look into it.
 
