@@ -2,6 +2,14 @@
 
 This is my PS Vita port of *Jade Empire: Special Edition*. It runs the 32-bit Android release using a homebrew loader. I’ve confirmed that v0.1.49 reaches the title screen from a fresh install on my Vita using the three files listed below.
 
+## Performance
+
+I strongly recommend overclocking your PS Vita for this port.
+I tested using [PSVshellPlus](https://github.com/GrapheneCt/PSVshellPlus), with all clock speeds set to their maximum available values.
+
+Running the game at stock clock speeds may result in significantly
+lower performance.
+
 ## Install
 
 1. Install the `kubridge` kernel plugin and place `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`.
