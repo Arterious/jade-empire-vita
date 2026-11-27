@@ -47,4 +47,4 @@ The installable package is `build/JadeEmpire.vpk`. Keep the matching unstripped 
 
 If you enjoy this port and would like to support its continued development, donations are always appreciated!
 
-[![Donate with PayPal](https://www.paypalobjects.com/en_US/i/btn/btn_donate_LG.gif)](https://www.paypal.com/donate/?hosted_button_id=MJ278SX6UTE26)
+[![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/donate/?hosted_button_id=MJ278SX6UTE26)
