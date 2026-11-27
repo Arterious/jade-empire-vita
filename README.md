@@ -42,3 +42,9 @@ cmake --build build -j4
 ```
 
 The installable package is `build/JadeEmpire.vpk`. Keep the matching unstripped ELF at `build/JadeEmpire` alongside the release so you can trace crash addresses back to the source.
+
+## Support Development
+
+If you enjoy this port and would like to support its continued development, donations are always appreciated.
+
+[![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)]((https://www.paypal.com/donate/?hosted_button_id=MJ278SX6UTE26)
