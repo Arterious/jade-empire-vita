@@ -53,7 +53,7 @@ The installable package is `build/JadeEmpire.vpk`. Keep the matching unstripped 
 
 ## Support Development
 
-If you enjoy this port and would like to support its continued development, donations are always appreciated!
+If you would like to support my independent homebrew development, voluntary donations are appreciated but never required. All releases and source code remain freely accessible.
 
 [![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/donate/?hosted_button_id=MJ278SX6UTE26)
 
