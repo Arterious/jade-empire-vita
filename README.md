@@ -14,7 +14,7 @@ lower performance.
 
 1. Install the [kubridge](https://github.com/bythos14/kubridge/releases) kernel plugin and place `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`.
 2. Download the latest [Jade Empire VPK](https://github.com/Arterious/jade-empire-vita/releases) and install it using VitaShell.
-3. Copy the 32-bit Android APK and both expansion files to `ux0:data/jadeempire/`. If you need help finding the version I tested, try Googling “Jade Empire Special Edition Android APK with OBB”. Make sure you have three separate files:
+3. Copy the 32-bit Android APK and both expansion files from your own legally obtained copy of Jade Empire: Special Edition to `ux0:data/jadeempire/`. If you are unsure which version is compatible, refer to the exact filenames of the tested release listed below. Make sure you have three separate files:
 
    - `Jade-Empire-v1-0-0-143255.apk`
    - `main.10.com.aspyr.jadeempire.obb`
@@ -56,3 +56,10 @@ The installable package is `build/JadeEmpire.vpk`. Keep the matching unstripped 
 If you enjoy this port and would like to support its continued development, donations are always appreciated!
 
 [![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/donate/?hosted_button_id=MJ278SX6UTE26)
+
+
+## Disclaimer
+
+This is an unofficial PS Vita compatibility project for *Jade Empire: Special Edition*.
+
+This project is not endorsed by or affiliated with EA or its licensors.
