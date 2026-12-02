@@ -1,6 +1,6 @@
 # Jade Empire for PS Vita
 
-This is my PS Vita port of *Jade Empire: Special Edition*. It runs the 32-bit Android release using a homebrew loader. I’ve confirmed that v0.1.49 reaches the title screen from a fresh install on my Vita using the three files listed below.
+This is my PS Vita port of *Jade Empire: Special Edition*. It runs the 32-bit Android release using a homebrew loader. I’ve confirmed that v0.1.50 reaches the title screen from a fresh install on my Vita using the three files listed below.
 
 ## Performance
 
