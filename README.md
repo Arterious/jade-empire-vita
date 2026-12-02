@@ -24,6 +24,14 @@ lower performance.
 
 If you’re upgrading, install the new VPK over the previous version. Settings and logs are in `ux0:data/jadeempire/`.
 
+## Language
+
+The game follows your Vita’s system language by default. It has English, French, German, Spanish, Italian, Polish, Russian, Czech, Hungarian and Chinese text. Any other system language plays in English.
+
+To choose a different language, press SELECT while the loading screen shows "Press SELECT to change the language", then pick one from the list and confirm. Your choice is saved for future launches. Choose "Automatic" to go back to the system language.
+
+You can also set it under `[Vita]` in `ux0:data/jadeempire/settings.ini`, for example `Language=French` or `Language=Auto`. The Vita has no Czech or Hungarian system language, so pick those from the list or set them here.
+
 ## Known issue
 
 I lost audio once during the boss fight in the Spirit Cave. The game kept running and the sound came back on its own after a few minutes I'm investigating.
@@ -32,17 +40,23 @@ If you run into this or another issue, please tell me which loader version you w
 
 ## Build
 
-I built the loader with the softfp VitaSDK snapshot `sdk-vita_softfp-snapshot-20260828.667.1` and the following dependencies:
+I built the loader with the softfp VitaSDK snapshot `sdk-vita_softfp-snapshot-20260828.667.1` from the [nightly-softfp channel](https://vitasdk.org/vitasdk-web/channel/nightly-softfp/downloads.html) and the following dependencies:
 
 - SDL2 `2.32.8` with the VitaSDK `sdl2_vitagl` patch
 - vitaGL at commit `464876a`, with `vitagl/vitagl-je.patch` from this repository
 - vitaShaRK `v1.7` and SceShaccCgExt `v1.0.1`
 - The bythos14 fork of `kubridge` at commit `417ddde`
-- `math-neon`, `zlib` and `taiHEN`
+- `math-neon` at commit `0faab81`, zlib `1.4` and taiHEN `0.11`
 
-Apply the vitaGL patch, then build and install vitaGL for the softfp SDK with `NO_SPLASHSCREEN=1`, `SOFTFP_ABI=1`, `HAVE_SHARK_LOG=1`, `LOG_ERRORS=1` and `HAVE_SHADER_CACHE=1`.
+`tools/setup_deps.sh` builds all of these at those versions and installs them into your SDK, including the vitaGL patch and its build flags (`NO_SPLASHSCREEN=1`, `SOFTFP_ABI=1`, `HAVE_SHARK_LOG=1`, `LOG_ERRORS=1` and `HAVE_SHADER_CACHE=1`):
 
-With `VITASDK` set and `$VITASDK/bin` on your `PATH`, run these commands from the repository root:
+```sh
+export VITASDK=/path/to/vitasdk
+export PATH=$VITASDK/bin:$PATH
+tools/setup_deps.sh
+```
+
+Then build the loader from the repository root:
 
 ```sh
 cmake -S . -B build
@@ -57,6 +71,18 @@ If you would like to support my independent homebrew development, voluntary dona
 
 [![Donate with PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/donate/?hosted_button_id=MJ278SX6UTE26)
 
+
+## Licence
+
+My code in this repository is released into the public domain under [CC0 1.0](LICENSE), so you’re free to use, change and share it however you like.
+
+A few parts come from other projects and keep their own licences:
+
+- `vitagl/vitagl-je.patch`: changes to vitaGL, LGPL 2.1 ([vitagl/COPYING.LESSER](vitagl/COPYING.LESSER))
+- `loader/third_party/stb_vorbis.c`: public domain or MIT (see the end of the file)
+- `loader/debugScreenFont.c`: PSPSDK BSD licence (see the file header)
+
+Jade Empire, its Android libraries and its data files belong to their respective owners. They aren’t covered by this licence and are never included in this repository or its releases.
 
 ## Disclaimer
 

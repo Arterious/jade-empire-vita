@@ -57,6 +57,11 @@ void plat_text_write(void *dst, const void *src, uint32_t len);
 void plat_flush_caches(const void *p, uint32_t len);
 void plat_mem_report(const char *tag);           /* "[mem] ..." line: system and newlib heap */
 
+/* ---- system ---- */
+int plat_system_language(void);                  /* SCE_SYSTEM_PARAM_LANG_*, -1 when unknown */
+int plat_select_seen(void);                      /* 1 once SELECT was pressed at start-up */
+int plat_select_done(void);                      /* stops watching SELECT and hides the hint */
+
 /* ---- debugging ---- */
 void plat_debug_print(const char *line);         /* to the system debug output */
 int plat_combo_pressed(void);                    /* L + R + d-pad down, once per press */
@@ -68,6 +73,8 @@ void screen_line(const char *text);
 void screen_stage(const char *text);             /* grey, indented */
 void screen_status(const char *text);            /* rewrites the current line */
 void screen_fatal(const char *message) __attribute__((noreturn));   /* until START */
+/* d-pad menu: the index chosen, or -1 when backed out */
+int screen_menu(const char *title, const char *const *items, int count, int selected);
 
 /* ---- audio ports ---- */
 int plat_audio_grain(void);                      /* samples per output call */

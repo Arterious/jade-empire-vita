@@ -4,7 +4,7 @@
 /* Constants shared by the loader modules. */
 
 #ifndef JE_VERSION
-#define JE_VERSION        "0.1.49"
+#define JE_VERSION        "0.1.50"
 #endif
 
 /* Everything the loader and the game keep on the card lives here. */

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "fakejni.h"
+#include "lang.h"
 #include "log.h"
 #include "main.h"
 #include "usercfg.h"
@@ -58,7 +59,6 @@ static int jni_log_budget = 4000;
 	} \
 } while (0)
 
-static int jni_language;   /* getCurrentLanguage: 0 is English */
 
 static int valid(const jobj_t *o) {
 	return (uintptr_t)o > 0xfff && o->magic == JOBJ_MAGIC;
@@ -195,7 +195,7 @@ static jval_t call_method(const jmember_t *m, va_list ap) {
 	const char *name = m ? m->name : "?";
 	int r = 0;
 	if (!strcmp(name, "getCurrentLanguage")) {
-		r = jni_language;
+		r = lang_current();
 	} else if (!strcmp(name, "IsTV")) {
 		r = 0;
 	} else if (!strcmp(name, "IsPhone") || !strcmp(name, "HasTouchScreen")) {

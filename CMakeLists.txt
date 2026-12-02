@@ -22,7 +22,7 @@ else()
   set(VITA_TITLEID  "JADE00001")
 endif()
 add_definitions(-DJE_TITLEID="${VITA_TITLEID}")
-set(VITA_VERSION  "01.49")
+set(VITA_VERSION  "01.50")
 # ATTRIBUTE2=12: extended memory partition, needed for the large newlib heap.
 set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
 
@@ -49,6 +49,7 @@ add_executable(JadeEmpire
   loader/bionic_pthread.c
   loader/android.c
   loader/jni.c
+  loader/lang.c
   loader/sdl_glue.c
   loader/gl_glue.c
   loader/gl_glsl.c

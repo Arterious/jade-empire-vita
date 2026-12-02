@@ -6,6 +6,7 @@
 #include <strings.h>
 
 #include "config.h"
+#include "lang.h"
 #include "log.h"
 #include "plat.h"
 #include "replace.h"
@@ -33,6 +34,7 @@ static const char cfg_default_text[] =
 	"BloomLighting=0\n"
 	"\n"
 	"[Vita]\n"
+	"Language=Auto\n"
 	"MenuTriggers=1\n"
 	"Resolution=960\n"
 	"VSync=1\n"
@@ -77,6 +79,8 @@ static const struct {
 	const char *key;
 	const char *text;
 } cfg_vita_options[] = {
+	{ "Language",
+	  "Language=Auto\n" },
 	{ "Resolution",
 	  "Resolution=960\n" },
 	{ "VSync",
@@ -220,6 +224,16 @@ static void cfg_parse(char *text) {
 		char *val = cfg_trim(eq + 1);
 		char *end;
 		long number = strtol(val, &end, 10);
+		/* Language= also takes a name or code */
+		if (!strcasecmp(section, "Vita") && !strcasecmp(key, "Language") && (end == val || *end != '\0')) {
+			int lang = lang_parse(val);
+			if (lang < LANG_AUTO) {
+				log_printf("[cfg] settings.ini line %d: Language \"%s\" not known, using Auto", line_no, val);
+				lang = LANG_AUTO;
+			}
+			number = lang;
+			end = val + 1;
+		}
 		if (end == val || *key == '\0') {
 			log_printf("[cfg] settings.ini line %d ignored: \"%s\" is not a whole number", line_no, val);
 			continue;
@@ -329,6 +343,92 @@ static void cfg_migrate(int file_defaults) {
 	if (changed && cfg_store(text, size) != 0)
 		log_printf("[cfg] settings.ini could not be updated");
 	free(text);
+}
+
+/* Writes key=text to [Vita] in settings.ini. */
+int cfg_set_vita(const char *key, const char *text, int value) {
+	uint32_t size = 0;
+	char *file = plat_read_file(CFG_PATH, &size);
+	if (!file) {
+		file = strdup("");
+		size = 0;
+		if (!file)
+			return -1;
+	}
+	char line_text[0x60];
+	int line_len = snprintf(line_text, sizeof(line_text), "%s=%s", key, text);
+	size_t key_len = strlen(key);
+
+	int in_vita = 0;
+	uint32_t at = 0, start = 0, end = 0;
+	int found = 0;
+	while (at < size) {
+		uint32_t line_end = at;
+		while (line_end < size && file[line_end] != '\n' && file[line_end] != '\r')
+			line_end++;
+		uint32_t p = at;
+		while (p < line_end && (file[p] == ' ' || file[p] == '\t'))
+			p++;
+		if (p < line_end && file[p] == '[') {
+			in_vita = line_end - p >= 6 && !strncasecmp(file + p, "[Vita]", 6);
+		} else if (in_vita && line_end - p > key_len && !strncasecmp(file + p, key, key_len)) {
+			uint32_t q = p + key_len;
+			while (q < line_end && (file[q] == ' ' || file[q] == '\t'))
+				q++;
+			if (q < line_end && file[q] == '=') {
+				start = p;
+				end = line_end;
+				found = 1;
+				break;
+			}
+		}
+		at = line_end;
+		while (at < size && (file[at] == '\n' || file[at] == '\r'))
+			at++;
+	}
+
+	char *out;
+	uint32_t out_size;
+	if (found) {
+		out_size = size - (end - start) + line_len;
+		out = malloc(out_size + 1);
+		if (out) {
+			memcpy(out, file, start);
+			memcpy(out + start, line_text, line_len);
+			memcpy(out + start + line_len, file + end, size - end);
+		}
+	} else {
+		const char *head = size && file[size - 1] != '\n' ? "\n\n[Vita]\n" : "\n[Vita]\n";
+		size_t head_len = strlen(head);
+		out_size = size + head_len + line_len + 1;
+		out = malloc(out_size + 1);
+		if (out) {
+			memcpy(out, file, size);
+			memcpy(out + size, head, head_len);
+			memcpy(out + size + head_len, line_text, line_len);
+			out[out_size - 1] = '\n';
+		}
+	}
+	free(file);
+	if (!out)
+		return -1;
+	int err = cfg_store(out, out_size);
+	free(out);
+	if (err != 0) {
+		log_printf("[cfg] settings.ini could not be updated with %s", line_text);
+		return -1;
+	}
+
+	int idx = cfg_find("Vita", key);
+	if (idx < 0 && cfg_count < CFG_MAX_ENTRIES) {
+		idx = cfg_count++;
+		snprintf(cfg_entries[idx].section, CFG_NAME_LEN, "%s", "Vita");
+		snprintf(cfg_entries[idx].key, CFG_NAME_LEN, "%s", key);
+	}
+	if (idx >= 0)
+		cfg_entries[idx].value = value;
+	log_printf("[cfg] settings.ini: %s", line_text);
+	return 0;
 }
 
 int cfg_get_int(const char *key, int def) {

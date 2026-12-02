@@ -5,6 +5,7 @@
 #include <malloc.h>
 #include <zlib.h>
 #include <pthread.h>
+#include <psp2/apputil.h>
 #include <psp2/audioout.h>
 #include <psp2/ctrl.h>
 #include <psp2/io/dirent.h>
@@ -14,6 +15,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/system_param.h>
 #include <kubridge.h>
 
 #include "config.h"
@@ -44,6 +46,7 @@ extern uint32_t _newlib_heap_size_user;
 static int screen_ready;
 static int screen_disabled;
 static int combo_held;
+static int select_seen;
 static int bgm_port_taken;                 /* only one BGM port exists */
 
 /* ---- files ---- */
@@ -346,6 +349,34 @@ int plat_combo_pressed(void) {
 	return 0;
 }
 
+int plat_select_seen(void) {
+	SceCtrlData pad;
+	if (!select_seen && sceCtrlPeekBufferPositive(0, &pad, 1) >= 0 && (pad.buttons & SCE_CTRL_SELECT))
+		select_seen = 1;
+	return select_seen;
+}
+
+/* Polls SELECT while the language hint is up, so a short press counts. */
+static volatile int select_watching;
+
+static void select_watch(void *arg) {
+	(void)arg;
+	while (select_watching && !plat_select_seen())
+		sceKernelDelayThread(20000);
+}
+
+static void screen_redraw(void);
+static int hint_shown;
+
+int plat_select_done(void) {
+	select_watching = 0;
+	int seen = plat_select_seen();
+	if (hint_shown && !seen)
+		screen_redraw();
+	hint_shown = 0;
+	return seen;
+}
+
 /* ---- the start-up screen ---- */
 
 /* The debug screen at twice the font size, set up on first use. */
@@ -364,6 +395,8 @@ static int screen_init(void) {
 extern void *psvDebugScreenPixels(void);
 static gzFile splash;
 static int last_stage = -1;
+static int hint_drawn;
+static int enter_is_circle(void);
 
 void screen_progress(unsigned stage) {
 	if (screen_disabled || stage > 10 || (int)stage <= last_stage || !screen_init()) return;
@@ -393,6 +426,82 @@ void screen_progress(unsigned stage) {
 		if (last_stage < 0) psvDebugScreenPrintf("Loading Jade Empire...");
 		last_stage = stage;
 	}
+	if (!hint_drawn) {
+		/* centred, clear of FPS counters at the top */
+		static const char hint[] = "Press SELECT to change the language";
+		int x = (960 - (int)(sizeof(hint) - 1) * 16) / 2, y = 544 / 2 - 8;
+		psvDebugScreenSetCoordsXY(&x, &y);
+		psvDebugScreenPrintf("\e[0m\e[37m%s\e[0m", hint);
+		hint_drawn = 1;
+		hint_shown = 1;
+		select_watching = 1;
+		if (plat_thread_start("je_select", select_watch, NULL, 0x2000, 0) < 0)
+			select_watching = 0;
+	}
+	plat_select_seen();
+}
+
+/* Redraws the splash and the current caption without the hint. */
+static void screen_redraw(void) {
+	int stage = last_stage;
+	if (splash)
+		gzclose(splash);
+	splash = NULL;
+	last_stage = -1;
+	hint_drawn = 1;
+	psvDebugScreenPrintf("\e[0m\e[2J\e[1;1H");
+	if (stage >= 0)
+		screen_progress((unsigned)stage);
+}
+
+static uint32_t menu_buttons(void) {
+	SceCtrlData pad;
+	if (sceCtrlPeekBufferPositive(0, &pad, 1) < 0)
+		return 0;
+	return pad.buttons;
+}
+
+int screen_menu(const char *title, const char *const *items, int count, int selected) {
+	if (screen_disabled || count <= 0 || !screen_init())
+		return -1;
+	uint32_t ok = enter_is_circle() ? SCE_CTRL_CIRCLE : SCE_CTRL_CROSS;
+	uint32_t back = ok == SCE_CTRL_CROSS ? SCE_CTRL_CIRCLE : SCE_CTRL_CROSS;
+	const char *ok_name = ok == SCE_CTRL_CROSS ? "Cross" : "Circle";
+	const char *back_name = ok == SCE_CTRL_CROSS ? "Circle" : "Cross";
+	if (selected < 0 || selected >= count)
+		selected = 0;
+
+	/* wait for SELECT to be released */
+	for (int i = 0; i < 300 && menu_buttons() != 0; i++)
+		sceKernelDelayThread(10000);
+
+	int result = -1, drawn = -1;
+	uint32_t prev = 0xffffffffu;
+	for (;;) {
+		if (drawn != selected) {
+			psvDebugScreenPrintf("\e[0m\e[2J\e[1;1H\n  \e[33;1m%s\e[0m\n\n", title);
+			for (int i = 0; i < count; i++)
+				psvDebugScreenPrintf(i == selected ? "  \e[30;47m > %s \e[0m\n" : "    %s\n", items[i]);
+			psvDebugScreenPrintf("\n  \e[37;2mUp/Down: choose   %s: confirm   %s: keep the current one\e[0m\n",
+			                     ok_name, back_name);
+			drawn = selected;
+		}
+		uint32_t now = menu_buttons();
+		uint32_t pressed = now & ~prev;
+		prev = now;
+		if (pressed & SCE_CTRL_UP)
+			selected = (selected + count - 1) % count;
+		else if (pressed & SCE_CTRL_DOWN)
+			selected = (selected + 1) % count;
+		else if (pressed & (ok | SCE_CTRL_START)) {
+			result = selected;
+			break;
+		} else if (pressed & back)
+			break;
+		sceKernelDelayThread(16000);
+	}
+	screen_redraw();
+	return result;
 }
 
 void screen_off(void) {
@@ -470,4 +579,42 @@ void plat_audio_volume(int port, float volume) {
 
 void plat_audio_close(int port) {
 	sceAudioOutReleasePort(port);
+}
+
+/* ---- system ---- */
+
+static int apputil_ready;
+
+static void apputil_init(void) {
+	if (apputil_ready)
+		return;
+	/* fails harmlessly if another module already initialised it */
+	SceAppUtilInitParam init;
+	SceAppUtilBootParam boot;
+	memset(&init, 0, sizeof(init));
+	memset(&boot, 0, sizeof(boot));
+	int ret = sceAppUtilInit(&init, &boot);
+	if (ret < 0)
+		log_printf("[lang] sceAppUtilInit 0x%08x (already initialised?)", (unsigned)ret);
+	apputil_ready = 1;
+}
+
+int plat_system_language(void) {
+	apputil_init();
+	int lang = -1;
+	int err = sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_LANG, &lang);
+	if (err < 0) {
+		log_printf("[lang] system language could not be read (0x%08x)", (unsigned)err);
+		return -1;
+	}
+	return lang;
+}
+
+/* Circle confirms on Japanese and Asian consoles. */
+static int enter_is_circle(void) {
+	apputil_init();
+	int button = SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS;
+	if (sceAppUtilSystemParamGetInt(SCE_SYSTEM_PARAM_ID_ENTER_BUTTON, &button) < 0)
+		return 0;
+	return button == SCE_SYSTEM_PARAM_ENTER_BUTTON_CIRCLE;
 }

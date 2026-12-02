@@ -18,6 +18,7 @@
 #include <vitashark.h>
 
 #include "apk.h"
+#include "lang.h"
 #include "bionic.h"
 #include "clocks.h"
 #include "config.h"
@@ -323,6 +324,7 @@ int main(void) {
 	heap_hook_new();
 	je_recover_saves(DATA_PATH "/external/jade empire/saves", 1);
 	cfg_load();
+	lang_init();
 	heap_cache_init();
 	/* vitaGL: indexed draws copy client vertex data from the lowest index used. */
 	vgl_je_range_copy = cfg_get_int("VertexCopyRange", 1) != 0;
